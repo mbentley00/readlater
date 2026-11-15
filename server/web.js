@@ -295,7 +295,14 @@ mark[data-hl], mark[data-hl-id] { background:var(--mark); color:inherit; padding
    showed up as visible gaps around the inline element. */
 mark.flash { animation: hlflash 1.6s ease; }
 @keyframes hlflash { 0%,100% { background:var(--mark); } 25% { background:var(--accent); color:var(--accent-fg); } }
-.hl-panel { position:fixed; top:0; right:0; height:100%; width:min(360px,88vw); background:var(--card); border-left:1px solid var(--line); box-shadow:-4px 0 24px rgba(0,0,0,.15); overflow-y:auto; z-index:50; font-family:system-ui,sans-serif; }
+.hl-panel { position:fixed; top:0; right:0; height:100%; width:min(360px,88vw); background:var(--card); border-left:1px solid var(--line); box-shadow:-4px 0 24px rgba(0,0,0,.15); overflow-y:auto; overscroll-behavior:contain; scrollbar-width:thin; z-index:50; font-family:system-ui,sans-serif; }
+/* With a side panel open the page's own scrollbar would sit at the window's
+   right edge, beside the panel's and far from the article it scrolls: two bars
+   side by side. Hide the page's (the article still scrolls by wheel, touch and
+   keys) so the panel's is the only one; overscroll-behavior above keeps
+   scrolling past the end of the panel's list from scrolling the article. */
+html.panel-open { scrollbar-width:none; }
+html.panel-open::-webkit-scrollbar { display:none; }
 .hl-panel-head { display:flex; align-items:center; justify-content:space-between; padding:.9rem 1rem; border-bottom:1px solid var(--line); position:sticky; top:0; background:var(--card); }
 .hl-panel-body { padding:.5rem; }
 .hl-item-loc { font-size:.75rem; color:var(--muted); margin-top:.25rem; }
@@ -1413,6 +1420,7 @@ function setPanel(open) {
   if (open) document.getElementById('rel-panel').hidden = true; // one side panel at a time
   panel.hidden = !open;
   document.body.classList.toggle('hl-open', open);
+  document.documentElement.classList.toggle('panel-open', open);
 }
 document.getElementById('hl-toggle').addEventListener('click', () => setPanel(panel.hidden));
 document.getElementById('hl-close').addEventListener('click', () => setPanel(false));
@@ -1438,6 +1446,7 @@ function setRelPanel(open) {
   if (open) setPanel(false);
   relPanel.hidden = !open;
   document.body.classList.toggle('hl-open', open);
+  document.documentElement.classList.toggle('panel-open', open);
   if (open && !relLoaded) loadRelated();
 }
 function relMessage(text) {
