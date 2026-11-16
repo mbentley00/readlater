@@ -187,6 +187,24 @@ const ttsPending = [];
 const ttsFailedAt = new Map(); // articleId -> ms of last failure (backoff)
 const TTS_FAIL_COOLDOWN = 5 * 60 * 1000;
 let ttsRunning = false;
+const ttsProgress = new Map(); // articleId -> { done, total } paragraphs, while synthesizing
+// A '<id>.synth' marker sits beside the audio while it is being made. One still
+// there at startup means the last process died mid-synthesis (e.g. killed for
+// memory): count that as a failure, so the phone's next poll falls back to the
+// device voice instead of starting the same doomed job again. Scratch files
+// from that run go too.
+const ttsWorkBase = (id) => path.join(AUDIO_DIR, `${id}.tmp`);
+const ttsMarker = (id) => path.join(AUDIO_DIR, `${id}.synth`);
+for (const f of fs.readdirSync(AUDIO_DIR)) {
+  if (f.endsWith('.synth')) {
+    const id = f.slice(0, -'.synth'.length);
+    console.error(`TTS for ${id} was cut off by a restart — not retrying for now`);
+    ttsFailedAt.set(id, Date.now());
+  }
+  if (f.endsWith('.synth') || /\.tmp\.(pcm|opus|wav)$/.test(f)) {
+    try { fs.unlinkSync(path.join(AUDIO_DIR, f)); } catch {}
+  }
+}
 
 // ------------------------------------------------------- audio transcription
 // Uploaded podcast audio → transcript article. Same single-flight queue shape
@@ -523,24 +541,31 @@ async function pumpTts() {
     try {
       const a = store.getArticle(articleId, userId);
       if (a) {
-        const r = await tts.synthesizeArticle(a);
+        const t0 = Date.now();
+        fs.writeFileSync(ttsMarker(articleId), String(t0));
+        const r = await tts.synthesizeArticle(a, ttsWorkBase(articleId), (done, total) => {
+          ttsProgress.set(articleId, { done, total });
+        });
         // remove any prior file of the other format so only one is kept
         for (const ext of ['wav', 'opus']) {
           if (ext !== r.format) { try { fs.unlinkSync(audioFile(articleId, ext)); } catch {} }
         }
-        fs.writeFileSync(audioFile(articleId, r.format), r.audio);
+        fs.renameSync(r.file, audioFile(articleId, r.format));
         fs.writeFileSync(audioMetaFile(articleId), JSON.stringify({
           format: r.format, mime: r.mime, voice: r.voice, durationMs: r.durationMs,
           sampleRate: r.sampleRate, paragraphOffsetsMs: r.paragraphOffsetsMs,
-          size: r.audio.length, createdAt: Date.now(),
+          size: r.size, createdAt: Date.now(),
         }));
-        console.log(`TTS synthesized ${articleId}: ${r.audio.length} bytes ${r.format}, ${r.paragraphOffsetsMs.length} paragraphs`);
+        console.log(`TTS synthesized ${articleId}: ${r.size} bytes ${r.format}, ${r.paragraphOffsetsMs.length} paragraphs, `
+          + `${Math.round(r.durationMs / 60000)} min of audio in ${Math.round((Date.now() - t0) / 1000)}s`);
         ttsFailedAt.delete(articleId);
       }
     } catch (e) {
       console.error(`TTS failed for ${articleId}: ${e.message}`);
       ttsFailedAt.set(articleId, Date.now());
     } finally {
+      try { fs.unlinkSync(ttsMarker(articleId)); } catch {}
+      ttsProgress.delete(articleId);
       ttsQueued.delete(articleId);
     }
   }
@@ -740,8 +765,11 @@ async function fillSavedUrl(articleId, userId, artUrl) {
 }
 
 store.pruneSessions(Date.now());
-process.on('SIGINT', () => { store.close(); process.exit(0); });
-process.on('SIGTERM', () => { store.close(); process.exit(0); });
+// An orderly stop (a deploy) isn't the crash the .synth marker is there to
+// catch: drop the marker so the next process just starts that audio again.
+const clearTtsMarkers = () => { for (const id of ttsQueued) { try { fs.unlinkSync(ttsMarker(id)); } catch {} } };
+process.on('SIGINT', () => { clearTtsMarkers(); store.close(); process.exit(0); });
+process.on('SIGTERM', () => { clearTtsMarkers(); store.close(); process.exit(0); });
 
 const newId = () => crypto.randomBytes(8).toString('hex');
 
@@ -1850,7 +1878,8 @@ const server = http.createServer(async (req, res) => {
           return json(res, 200, { ready: true, ...meta });
         }
         const queued = enqueueTts(a.id, user.id);
-        return json(res, 200, { ready: false, enabled: tts.enabled(), queued });
+        const p = ttsProgress.get(a.id);
+        return json(res, 200, { ready: false, enabled: tts.enabled(), queued, ...(p ? { progress: p } : {}) });
       }
 
       // GET .../audio.<wav|opus> → stream the audio (Range for seeking)

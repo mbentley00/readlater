@@ -1,5 +1,6 @@
 'use strict';
 
+const fs = require('fs');
 const { spawn } = require('child_process');
 
 // Server-side text-to-speech: synthesize an article to a single WAV using a
@@ -296,13 +297,41 @@ function shortenPauses(pcm, sampleRate, {
 
 // ---- synthesis --------------------------------------------------------------
 
+// One request should take seconds; a stalled one must not hold the
+// single-flight queue (and the phone waiting on it) forever.
+const CHUNK_TIMEOUT_MS = 60_000;
+const CHUNK_ATTEMPTS = 3;
+// Requests in flight at once for one article (env TTS_CONCURRENCY).
+const TTS_CONCURRENCY = Math.max(1, parseInt(process.env.TTS_CONCURRENCY || '8', 10) || 8);
+
 async function synthChunk(text) {
+  let lastErr;
+  for (let attempt = 1; attempt <= CHUNK_ATTEMPTS; attempt++) {
+    try {
+      return await synthChunkOnce(text);
+    } catch (e) {
+      lastErr = e;
+      // A 4xx (bad key, no balance, bad input) won't fix itself on retry.
+      if (/^tts api 4\d\d/.test(e.message) && !/^tts api 429/.test(e.message)) throw e;
+      if (attempt < CHUNK_ATTEMPTS) await new Promise((r) => setTimeout(r, 2000 * attempt));
+    }
+  }
+  throw lastErr;
+}
+
+async function synthChunkOnce(text) {
   const c = cfg();
-  const resp = await fetch(c.url, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${c.key}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model: c.model, voice: c.voice, input: text, response_format: 'wav' }),
-  });
+  let resp;
+  try {
+    resp = await fetch(c.url, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${c.key}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: c.model, voice: c.voice, input: text, response_format: 'wav' }),
+      signal: AbortSignal.timeout(CHUNK_TIMEOUT_MS),
+    });
+  } catch (e) {
+    throw new Error(e.name === 'TimeoutError' ? `tts api timed out after ${CHUNK_TIMEOUT_MS / 1000}s` : `tts api: ${e.message}`);
+  }
   if (!resp.ok) {
     throw new Error(`tts api ${resp.status}: ${(await resp.text()).slice(0, 200)}`);
   }
@@ -337,7 +366,17 @@ function articleIntro(article) {
   return parts.join(' ');
 }
 
-async function synthesizeArticle(article) {
+/**
+ * Synthesize a whole article to an audio file. The audio goes through disk,
+ * never memory: an hour-long article is ~170 MB of PCM, and holding it (plus
+ * the copies a concat and a WAV wrap make) is more than the whole VM has —
+ * node was OOM-killed at the finish line, and the restart forgot the job, so
+ * the phone's next poll started it over. [workBase] is a path prefix for the
+ * scratch and output files ('<workBase>.pcm', '<workBase>.opus|.wav').
+ * Returns { file, format, mime, size, sampleRate, durationMs,
+ * paragraphOffsetsMs, voice }; the caller moves [file] into place.
+ */
+async function synthesizeArticle(article, workBase, onProgress) {
   const paragraphs = paragraphsOf(article);
   if (!paragraphs.length) throw new Error('no speakable text');
   // Announce the article: prepend the intro to the first paragraph (keeps the
@@ -345,65 +384,139 @@ async function synthesizeArticle(article) {
   const intro = articleIntro(article);
   if (intro) paragraphs[0] = `${intro} ${paragraphs[0]}`;
   const c = cfg();
-  const pcmParts = [];
   const paragraphOffsetsMs = [];
   let totalBytes = 0;
   let sampleRate = c.sampleRate;
   const bytesToMs = (bytes) => Math.round((bytes / 2) / sampleRate * 1000); // mono 16-bit
 
-  for (const para of paragraphs) {
-    // The offset is recorded BEFORE the paragraph's audio, using the running
-    // (already silence-capped) byte total, so highlight/resume stay accurate.
-    paragraphOffsetsMs.push(bytesToMs(totalBytes));
-    const paraParts = [];
-    let paraSr = sampleRate;
-    for (const chunk of chunkText(normalizeForTts(para))) {
-      const text = chunk.trim();
-      // Skip chunks with nothing to say (empty, or punctuation/symbols only) —
-      // those return empty audio and break the request.
-      if (!text || !/[\p{L}\p{N}]/u.test(text)) continue;
-      const wav = await synthChunk(text);
-      if (!wav) continue; // provider returned empty audio for this chunk
-      const { pcm, sampleRate: sr } = pcmOf(wav);
-      paraSr = sr; sampleRate = sr;
-      paraParts.push(pcm);
+  const pcmPath = `${workBase}.pcm`;
+  const cleanup = (...files) => { for (const f of files) { try { fs.unlinkSync(f); } catch {} } };
+  // Every request up front, in order. Skip chunks with nothing to say (empty,
+  // or punctuation/symbols only) — those return empty audio and break the request.
+  const paraChunks = paragraphs.map((para) => chunkText(normalizeForTts(para))
+    .map((chunk) => chunk.trim())
+    .filter((text) => text && /[\p{L}\p{N}]/u.test(text)));
+  const texts = paraChunks.flat();
+  // Each request takes ~20 s for a minute of speech, so one at a time is only
+  // ~3x real time — an hour-long article took ~20 minutes. Keep TTS_CONCURRENCY
+  // requests in flight and consume them in order; only that window of audio
+  // is ever held in memory.
+  const pending = new Array(texts.length);
+  let launched = 0;
+  let consumed = 0;
+  const launch = () => {
+    while (launched < texts.length && launched < consumed + TTS_CONCURRENCY) {
+      const p = synthChunk(texts[launched]);
+      p.catch(() => {}); // surfaced when awaited; stops an unhandled rejection after an earlier failure
+      pending[launched++] = p;
     }
-    let paraPcm = Buffer.concat(paraParts);
-    if (paraPcm.length && SHORTEN_PAUSES) {
-      try { paraPcm = shortenPauses(paraPcm, paraSr); } catch (e) { /* keep raw audio */ }
-    } else if (paraPcm.length && CAP_SILENCE) {
-      // legacy ffmpeg path, kept behind its env flag
-      const capped = await capSilence(Buffer.concat([wavHeader(paraPcm.length, paraSr), paraPcm]));
-      if (capped !== null) { try { paraPcm = pcmOf(capped).pcm; } catch (e) { /* keep raw */ } }
-    }
-    pcmParts.push(paraPcm);
-    totalBytes += paraPcm.length;
-  }
-  const pcm = Buffer.concat(pcmParts, totalBytes);
-  const wav = Buffer.concat([wavHeader(pcm.length, sampleRate), pcm]);
+  };
+  const nextWav = async () => {
+    launch();
+    const wav = await pending[consumed];
+    pending[consumed++] = null;
+    launch();
+    return wav;
+  };
 
-  // Compress to Opus (~10x smaller) for storage + download. Falls back to the
-  // raw WAV if ffmpeg is unavailable or fails, so nothing breaks.
-  let audio = wav;
-  let format = 'wav';
-  let mime = 'audio/wav';
+  const fd = fs.openSync(pcmPath, 'w');
   try {
-    audio = await encodeOpus(wav);
-    format = 'opus';
-    mime = 'audio/ogg';
+    for (let i = 0; i < paragraphs.length; i++) {
+      // The offset is recorded BEFORE the paragraph's audio, using the running
+      // (already silence-capped) byte total, so highlight/resume stay accurate.
+      paragraphOffsetsMs.push(bytesToMs(totalBytes));
+      const paraParts = [];
+      let paraSr = sampleRate;
+      for (let k = 0; k < paraChunks[i].length; k++) {
+        const wav = await nextWav();
+        if (!wav) continue; // provider returned empty audio for this chunk
+        const { pcm, sampleRate: sr } = pcmOf(wav);
+        paraSr = sr; sampleRate = sr;
+        paraParts.push(pcm);
+      }
+      let paraPcm = Buffer.concat(paraParts);
+      if (paraPcm.length && SHORTEN_PAUSES) {
+        try { paraPcm = shortenPauses(paraPcm, paraSr); } catch (e) { /* keep raw audio */ }
+      } else if (paraPcm.length && CAP_SILENCE) {
+        // legacy ffmpeg path, kept behind its env flag
+        const capped = await capSilence(Buffer.concat([wavHeader(paraPcm.length, paraSr), paraPcm]));
+        if (capped !== null) { try { paraPcm = pcmOf(capped).pcm; } catch (e) { /* keep raw */ } }
+      }
+      if (paraPcm.length) fs.writeSync(fd, paraPcm);
+      totalBytes += paraPcm.length;
+      if (onProgress) onProgress(i + 1, paragraphs.length);
+    }
+  } catch (e) {
+    fs.closeSync(fd);
+    cleanup(pcmPath);
+    throw e;
+  }
+  fs.closeSync(fd);
+
+  // Compress to Opus (~10x smaller) for storage + download. Falls back to a
+  // raw WAV if ffmpeg is unavailable or fails, so nothing breaks.
+  let file = `${workBase}.opus`;
+  let format = 'opus';
+  let mime = 'audio/ogg';
+  try {
+    await encodeOpusFile(pcmPath, sampleRate, file);
   } catch (e) {
     console.error(`opus encode failed, storing WAV: ${e.message}`);
+    cleanup(file);
+    file = `${workBase}.wav`;
+    format = 'wav';
+    mime = 'audio/wav';
+    try {
+      await pcmFileToWav(pcmPath, sampleRate, totalBytes, file);
+    } catch (e2) {
+      cleanup(pcmPath, file);
+      throw e2;
+    }
   }
+  cleanup(pcmPath);
 
   return {
-    audio,
+    file,
     format,
     mime,
+    size: fs.statSync(file).size,
     sampleRate,
     durationMs: bytesToMs(totalBytes),
     paragraphOffsetsMs,
     voice: c.voice,
   };
+}
+
+/** Raw mono 16-bit PCM file -> Opus-in-Ogg file, all on disk. */
+function encodeOpusFile(pcmPath, sampleRate, outPath) {
+  return new Promise((resolve, reject) => {
+    const ff = spawn('ffmpeg', [
+      '-hide_banner', '-loglevel', 'error', '-y',
+      '-f', 's16le', '-ar', String(sampleRate), '-ac', '1', '-i', pcmPath,
+      '-c:a', 'libopus', '-b:a', '28k', '-ar', '24000', '-ac', '1',
+      '-f', 'ogg', outPath,
+    ], { stdio: ['ignore', 'ignore', 'pipe'] });
+    const err = [];
+    ff.stderr.on('data', (c) => err.push(c));
+    ff.on('error', reject); // e.g. ffmpeg not installed
+    ff.on('close', (code) => {
+      let size = 0;
+      try { size = fs.statSync(outPath).size; } catch {}
+      if (code === 0 && size > 0) resolve();
+      else reject(new Error(`ffmpeg exit ${code}: ${Buffer.concat(err).toString().slice(0, 200)}`));
+    });
+  });
+}
+
+/** Raw PCM file -> WAV file (header + streamed copy). */
+function pcmFileToWav(pcmPath, sampleRate, pcmLen, outPath) {
+  fs.writeFileSync(outPath, wavHeader(pcmLen, sampleRate));
+  return new Promise((resolve, reject) => {
+    const out = fs.createWriteStream(outPath, { flags: 'a' });
+    out.on('error', reject);
+    out.on('finish', resolve);
+    fs.createReadStream(pcmPath).on('error', reject).pipe(out);
+  });
 }
 
 /** Shorten over-long silences in a WAV via ffmpeg's silenceremove, so the
@@ -452,4 +565,4 @@ function encodeOpus(wav) {
   });
 }
 
-module.exports = { enabled, paragraphsOf, synthesizeArticle, encodeOpus, cfg, shortenPauses, normalizeForTts };
+module.exports = { enabled, paragraphsOf, synthesizeArticle, encodeOpus, encodeOpusFile, cfg, shortenPauses, normalizeForTts };
