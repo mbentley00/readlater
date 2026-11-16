@@ -154,13 +154,13 @@ function paragraphsOf(article) {
 }
 
 /** Split a long paragraph into <=MAX_CHUNK_CHARS pieces at sentence bounds. */
-function chunkText(text) {
-  if (text.length <= MAX_CHUNK_CHARS) return [text];
+function chunkText(text, max = MAX_CHUNK_CHARS) {
+  if (text.length <= max) return [text];
   const sentences = text.match(/[^.!?]+[.!?]+[\s]*|[^.!?]+$/g) || [text];
   const chunks = [];
   let cur = '';
   for (const s of sentences) {
-    if (cur && cur.length + s.length > MAX_CHUNK_CHARS) { chunks.push(cur.trim()); cur = ''; }
+    if (cur && cur.length + s.length > max) { chunks.push(cur.trim()); cur = ''; }
     cur += s;
   }
   if (cur.trim()) chunks.push(cur.trim());
@@ -565,4 +565,68 @@ function encodeOpus(wav) {
   });
 }
 
-module.exports = { enabled, paragraphsOf, synthesizeArticle, encodeOpus, encodeOpusFile, cfg, shortenPauses, normalizeForTts };
+// ---- streaming: the article as short segments, each synthesized on its own ---
+//
+// Making the whole article before anything plays takes minutes for a long
+// one. Streamed, the phone asks for segment after segment and the first sound
+// needs only the first segment. A segment is a run of whole sentences inside
+// one paragraph; a paragraph's FIRST segment is kept short, because that is
+// where playback starts (the top, or a resume/jump to a paragraph).
+
+const SEG_FIRST_CHARS = 220;
+const SEG_CHARS = 480;
+
+/** [{ p, text }] in speaking order; p is the paragraphsOf() index. Every
+ *  segment has something to say. */
+function segmentsOf(article) {
+  const paragraphs = paragraphsOf(article);
+  const intro = articleIntro(article);
+  if (paragraphs.length && intro) paragraphs[0] = `${intro} ${paragraphs[0]}`;
+  const out = [];
+  paragraphs.forEach((para, p) => {
+    const text = normalizeForTts(para);
+    const pieces = chunkText(text, SEG_FIRST_CHARS);
+    // Short first piece, then regroup the rest into fuller segments.
+    const first = pieces.shift();
+    const rest = pieces.length ? chunkText(pieces.join(' '), SEG_CHARS) : [];
+    for (const t of [first, ...rest]) {
+      const s = String(t || '').trim();
+      if (s && /[\p{L}\p{N}]/u.test(s)) out.push({ p, text: s });
+    }
+  });
+  return { paragraphs: paragraphs.length, segments: out };
+}
+
+/** Trim near-silence at the edges of [pcm] down to [leadMs] / [tailMs], so
+ *  segments played back to back join with a natural pause, not two. */
+function trimEdges(pcm, sampleRate, leadMs, tailMs, dbfs = PAUSE_DBFS) {
+  const samples = Math.floor(pcm.length / 2);
+  const threshold = 32767 * Math.pow(10, dbfs / 20);
+  let a = 0;
+  while (a < samples && Math.abs(pcm.readInt16LE(a * 2)) <= threshold) a++;
+  let b = samples;
+  while (b > a && Math.abs(pcm.readInt16LE((b - 1) * 2)) <= threshold) b--;
+  if (a >= b) return pcm; // all quiet: leave it
+  const lead = Math.round((sampleRate * leadMs) / 1000);
+  const tail = Math.round((sampleRate * tailMs) / 1000);
+  const start = Math.max(0, a - lead);
+  const end = Math.min(samples, b + tail);
+  return pcm.subarray(start * 2, end * 2);
+}
+
+/** One segment → Opus bytes. [paraEnd]: the last segment of its paragraph,
+ *  which keeps a longer tail (the paragraph break). */
+async function synthSegment(text, { paraEnd = false } = {}) {
+  const wav = await synthChunk(text);
+  if (!wav) throw new Error('empty audio');
+  let { pcm, sampleRate } = pcmOf(wav);
+  if (SHORTEN_PAUSES) { try { pcm = shortenPauses(pcm, sampleRate); } catch { /* keep raw */ } }
+  pcm = trimEdges(pcm, sampleRate, 40, paraEnd ? 420 : 200);
+  const opus = await encodeOpus(Buffer.concat([wavHeader(pcm.length, sampleRate), pcm]));
+  return { opus, durationMs: Math.round((pcm.length / 2) / sampleRate * 1000) };
+}
+
+module.exports = {
+  enabled, paragraphsOf, synthesizeArticle, encodeOpus, encodeOpusFile, cfg, shortenPauses, normalizeForTts,
+  segmentsOf, synthSegment, trimEdges,
+};

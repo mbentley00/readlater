@@ -123,6 +123,9 @@ class TtsService : Service() {
         /** Consecutive fallen-back paragraphs before the file path is abandoned
          *  for the rest of the article. */
         private const val MAX_FALLBACK_RUN = 3
+        /** Streamed server voice: segments downloaded at once, and how far ahead. */
+        private const val CLOUD_FETCH_THREADS = 3
+        private const val CLOUD_FETCH_AHEAD = 4
 
         /** A saved position inside this fraction of an article doesn't count as
          *  progress worth resuming — playback starts at the top instead. */
@@ -568,6 +571,14 @@ class TtsService : Service() {
                     if (b != null) {
                         currentIndex = b.second
                         resumePositionMs = b.third + ((head - b.first) * 1000 / trackSampleRate).toInt()
+                    } else resumePositionMs = 0
+                } else if (cloudStream) {
+                    val pos = trackPositionMs()
+                    val m = synchronized(cloudMarks) { cloudMarks.lastOrNull { it.startMs <= pos } }
+                    if (m != null) {
+                        currentIndex = m.block
+                        cloudResumePara = m.para
+                        resumePositionMs = m.msIntoPara + (pos - m.startMs).coerceAtLeast(0)
                     } else resumePositionMs = 0
                 } else {
                     resumePositionMs = trackPositionMs()
@@ -1650,21 +1661,48 @@ class TtsService : Service() {
     private var speakableBlocks: List<Int> = emptyList() // app block indices that are speakable
     private fun serverAudioFile(id: String, ext: String) = java.io.File(cacheDir, "server-$id.$ext")
 
+    // --- Server voice, STREAMED: when the whole-article audio isn't made yet,
+    // the server makes it a few sentences at a time as we ask (see
+    // ttsstream.js), so playback starts after one short segment instead of
+    // after the whole article. Segments play back to back through one
+    // AudioTrack, like deviceStreamMode. serverMode stays true alongside.
+    // Positions here are paragraph-relative: resumePositionMs is ms into the
+    // paused paragraph (cloudResumePara, the server's paragraph index).
+    private var cloudStream = false
+    private var cloudVersion = ""
+    private var cloudSegParas = IntArray(0) // server paragraph spoken by each segment
+    private var cloudParagraphs = 0
+    private var cloudResumePara = -1
+    /** Where each written segment begins on the track: source ms since the
+     *  track started, the app block and server paragraph it speaks, and how far
+     *  into that paragraph it starts. */
+    private class CloudMark(val startMs: Int, val block: Int, val para: Int, val msIntoPara: Int)
+    private val cloudMarks = mutableListOf<CloudMark>()
+    /** Named by the stream ([gen]) too: a stopped stream's late downloads and
+     *  cleanup must not touch the files of the one that replaced it. */
+    private fun cloudSegFile(gen: Int, k: Int) = java.io.File(cacheDir, "cloudseg-$gen-$k.opus")
+    private fun deleteCloudSegFiles() {
+        cacheDir.listFiles()?.filter { it.name.startsWith("cloudseg-") }?.forEach { it.delete() }
+    }
+
     // Map between server paragraph index and app speakable-block position. When
     // the two segmentations have the same count this is 1:1; when they differ
     // (the server splits <p>/<li> differently than the reader) we map
     // proportionally so the highlight tracks across the whole article instead
     // of stalling partway.
+    /** How many paragraphs the server's audio has, however it is being played. */
+    private fun serverParaCount(): Int = if (cloudStream) cloudParagraphs else serverOffsetsMs.size
+
     private fun blockForServerParagraph(p: Int): Int {
         if (speakableBlocks.isEmpty()) return currentIndex
-        val n = serverOffsetsMs.size
+        val n = serverParaCount()
         val m = speakableBlocks.size
         val q = if (n == m || n <= 1) p else Math.round(p.toDouble() * (m - 1) / (n - 1)).toInt()
         return speakableBlocks[q.coerceIn(0, m - 1)]
     }
 
     private fun serverParagraphForBlock(blockIdx: Int): Int {
-        val n = serverOffsetsMs.size
+        val n = serverParaCount()
         val m = speakableBlocks.size
         if (n == 0 || m == 0) return 0
         val q = speakableBlocks.indexOfFirst { it >= blockIdx }.let { if (it < 0) m - 1 else it }
@@ -1688,7 +1726,11 @@ class TtsService : Service() {
 
     /** Resume playback of the current paragraph in whichever mode is active. */
     private fun playFromCurrent() {
-        if (serverMode) startServerStream(msForBlock(currentIndex)) else speakCurrent()
+        when {
+            cloudStream -> startCloudStream(currentIndex, 0, -1)
+            serverMode -> startServerStream(msForBlock(currentIndex))
+            else -> speakCurrent()
+        }
     }
 
     // What playbackHeadPosition counts, once a playback speed is set, is not
@@ -1858,6 +1900,7 @@ class TtsService : Service() {
     private fun discardPlayer() {
         releasePlayer()
         resumePositionMs = 0
+        cloudResumePara = -1
         playToken++
         cancelAudioWatchdog()
     }
@@ -1875,6 +1918,9 @@ class TtsService : Service() {
         synthRetried.clear()
         fallbackRun = 0
         serverMode = false
+        cloudStream = false
+        cloudSegParas = IntArray(0)
+        deleteCloudSegFiles()
         podcastFile = null
         podcastDurationMs = 0L
         podcastAds = emptyList()
@@ -2014,6 +2060,12 @@ class TtsService : Service() {
     /** Resume: continue the current paragraph from where we paused (we release
      *  the AudioTrack on pause, so we re-stream from the saved byte offset). */
     private fun resumeSpeaking() {
+        if (cloudStream) {
+            // resumePositionMs is ms into the paused paragraph here (zeroed by
+            // a paused next/prev/seek, like the other modes).
+            startCloudStream(currentIndex, resumePositionMs, cloudResumePara)
+            return
+        }
         if (serverMode) {
             // A paused next/prev/seek discards the player and zeroes the saved
             // offset; start from the paragraph it moved to, not the top.
@@ -2305,44 +2357,23 @@ class TtsService : Service() {
 
     /**
      * Try to play server-synthesized (Kokoro) audio. Returns true if it started.
-     * When the audio isn't cached yet it asks the server to generate it (so it's
-     * ready next time) and returns false so the caller uses the device voice now.
+     * Whole-article audio the server already has is downloaded and played as
+     * one file; otherwise it is streamed, segment by segment ([startCloudStream]).
+     * False (the caller uses the device voice) when the server can't be reached.
      */
     private suspend fun tryStartServerVoice(id: String, wait: Boolean = false): Boolean {
         // Bounded check so a slow/cold server doesn't delay the device-voice
-        // fallback. The audio-status GET also queues generation server-side.
+        // fallback. Peek: a status check that doesn't start whole-article
+        // generation — streaming makes only what is listened to.
         // Sleep mode ([wait]) gives a cold server longer before settling.
-        val initial = kotlinx.coroutines.withTimeoutOrNull(if (wait) 15_000L else 3500L) { app.apiClient.audioMeta(id) }
+        val initial = kotlinx.coroutines.withTimeoutOrNull(if (wait) 15_000L else 5000L) { app.apiClient.audioMeta(id, peek = true) }
         if (initial == null) {
-            scope.launch { runCatching { app.apiClient.audioMeta(id) } } // ensure generation is queued
-            logDbg("server audio check slow — device voice now; generating in background")
+            logDbg("server audio check slow/failed — device voice")
             return false
         }
         if (!initial.enabled) return false
-
-        val meta: com.readlater.app.data.ApiClient.AudioMeta = if (initial.ready) {
-            initial
-        } else if (!initial.queued) {
-            logDbg("server audio failed recently — device voice")
-            return false
-        } else if (!app.settings.waitForServerVoice && !wait) {
-            logDbg("server audio not cached — generating; using device voice now")
-            return false
-        } else {
-            // Forced wait: poll until the server finishes generating (generation
-            // was already queued by the status GET). Cancellable; ~3 min cap,
-            // 10 for sleep mode's long articles.
-            logDbg("server audio not cached — waiting for server voice")
-            var got: com.readlater.app.data.ApiClient.AudioMeta? = null
-            for (i in 0 until if (wait) 200 else 60) {
-                if (id != articleId || !isPlaying) return false // cancelled
-                kotlinx.coroutines.delay(3000)
-                val m = app.apiClient.audioMeta(id)
-                if (m?.ready == true) { got = m; break }
-                if (m != null && !m.queued) { logDbg("server voice generation failed — device voice"); return false }
-            }
-            got ?: run { logDbg("server voice wait timed out — device voice"); return false }
-        }
+        if (!initial.ready) return tryStartCloudStream(id, wait)
+        val meta = initial
 
         val fmt = if (meta.format == "opus") "opus" else "wav"
         val file = serverAudioFile(id, fmt)
@@ -2365,6 +2396,307 @@ class TtsService : Service() {
         logDbg("server voice ($fmt): ${serverOffsetsMs.size} paragraphs vs ${speakableBlocks.size} blocks, ${file.length()} bytes")
         startServerStream(msForBlock(currentIndex))
         return true
+    }
+
+    /** Fetch the segment list and start streaming the article. */
+    private suspend fun tryStartCloudStream(id: String, wait: Boolean): Boolean {
+        val list = kotlinx.coroutines.withTimeoutOrNull(if (wait) 20_000L else 8000L) {
+            app.apiClient.audioSegments(id)
+        } ?: run { logDbg("server voice can't be streamed — device voice"); return false }
+        if (id != articleId || !isPlaying) return false
+        cloudVersion = list.version
+        cloudSegParas = list.segments
+        cloudParagraphs = list.paragraphs
+        cloudResumePara = -1
+        serverOffsetsMs = IntArray(0)
+        serverMode = true
+        cloudStream = true
+        logDbg("server voice (stream): ${list.segments.size} segments, ${list.paragraphs} paragraphs vs ${speakableBlocks.size} blocks")
+        startCloudStream(currentIndex, 0, -1)
+        return true
+    }
+
+    /** Drop streaming and carry on with the device voice from where we are. */
+    private fun cloudFallback(why: String) {
+        logDbg("server voice stream: $why — device voice")
+        cloudStream = false
+        serverMode = false
+        releasePlayer()
+        speakCurrent()
+    }
+
+    /**
+     * Stream from app block [blockIdx], [fromMs] into it. [para] is the server
+     * paragraph to start in when known (a pause records it); otherwise the
+     * block's. Segments are fetched a few ahead on background threads, each
+     * decoded whole (a few seconds of audio) and written to one AudioTrack;
+     * [cloudMarks] keep the highlight on what is actually audible.
+     */
+    private fun startCloudStream(blockIdx: Int, fromMs: Int, para: Int) {
+        if (warmOutputFirst(fromMs) { startCloudStream(blockIdx, fromMs, para) }) return
+        releasePlayer()
+        val id = articleId ?: return
+        val segParas = cloudSegParas
+        val version = cloudVersion
+        val p0 = if (para >= 0 && blockForServerParagraph(para) == blockIdx) para else serverParagraphForBlock(blockIdx)
+        cloudResumePara = -1
+        val startSeg = segParas.indexOfFirst { it >= p0 }
+        if (startSeg < 0) { handleArticleComplete(); return }
+        audioStarted = false
+        trackStartMs = 0
+        synchronized(cloudMarks) { cloudMarks.clear() }
+        deleteCloudSegFiles() // whatever an earlier stream left behind
+        acquireWifiLock() // the radio is needed the whole way through; released on pause/stop
+        logDbg("stream (server) from block=$blockIdx para=$p0 seg=$startSeg/${segParas.size} +${fromMs}ms")
+        publishState(); updatePlaybackState(); updateNotification()
+        val speed = serverRate()
+        val myGen = ++playThreadGen
+        playThread = Thread {
+            val pool = java.util.concurrent.Executors.newFixedThreadPool(CLOUD_FETCH_THREADS)
+            val fetches = HashMap<Int, java.util.concurrent.Future<Boolean>>()
+            fun fetch(k: Int) = fetches.getOrPut(k) {
+                pool.submit<Boolean> { app.apiClient.downloadAudioSegment(id, version, k, cloudSegFile(myGen, k)) }
+            }
+            var track: android.media.AudioTrack? = null
+            try {
+                var skipFrames = -1L         // still to skip in the starting paragraph (-1: not yet known)
+                var writtenFrames = 0L
+                var sampleRate = 0
+                var frameBytes = 2
+                var curPara = -1
+                var paraFrames = 0L          // frames into curPara where the next write lands
+                var lastBlock = -1
+                var k = startSeg
+                while (k < segParas.size && myGen == playThreadGen) {
+                    for (j in k until minOf(segParas.size, k + CLOUD_FETCH_AHEAD)) fetch(j)
+                    // Wait for it, but notice a pause/skip meanwhile (the download
+                    // can take a while; this thread must not outlive its stream).
+                    var ok: Boolean? = null
+                    val f = fetch(k)
+                    while (ok == null && myGen == playThreadGen) {
+                        ok = try {
+                            f.get(300, java.util.concurrent.TimeUnit.MILLISECONDS)
+                        } catch (_: java.util.concurrent.TimeoutException) {
+                            null
+                        } catch (_: Exception) {
+                            false
+                        }
+                    }
+                    fetches.remove(k)
+                    if (myGen != playThreadGen) break
+                    if (ok != true) {
+                        mainHandler.post { if (myGen == playThreadGen && isPlaying && cloudStream) cloudFallback("segment $k failed") }
+                        return@Thread
+                    }
+                    if (segParas[k] != curPara) {
+                        if (curPara >= 0) skipFrames = 0 // the skip only applies to the starting paragraph
+                        curPara = segParas[k]
+                        paraFrames = 0
+                    }
+                    val segPara = curPara
+                    val block = blockForServerParagraph(segPara)
+                    var marked = false
+                    // Decoded straight into the track as it comes: the first
+                    // sound needs one Opus frame, not the whole segment.
+                    val done = decodeOpusStream(cloudSegFile(myGen, k)) { chunk, sr, ch ->
+                        if (myGen != playThreadGen) return@decodeOpusStream false
+                        var t = track
+                        if (t == null) {
+                            sampleRate = sr
+                            frameBytes = ch * 2
+                            val channelMask = if (ch >= 2) android.media.AudioFormat.CHANNEL_OUT_STEREO
+                                else android.media.AudioFormat.CHANNEL_OUT_MONO
+                            t = android.media.AudioTrack.Builder()
+                                .setAudioAttributes(playbackAudioAttributes)
+                                .setAudioFormat(
+                                    android.media.AudioFormat.Builder()
+                                        .setSampleRate(sr)
+                                        .setChannelMask(channelMask)
+                                        .setEncoding(android.media.AudioFormat.ENCODING_PCM_16BIT)
+                                        .build()
+                                )
+                                .setBufferSizeInBytes(fileTrackBufferBytes(sr, channelMask, frameBytes, speed))
+                                .setTransferMode(android.media.AudioTrack.MODE_STREAM)
+                                .build()
+                            track = t
+                            trackSampleRate = sr
+                            trackChannels = ch
+                            audioTrack = t // published before play(), so a pause can release it
+                            if (myGen != playThreadGen) return@decodeOpusStream false
+                            t.play()
+                            markTrackStarted()
+                            applyTrackSpeed(t, speed) // after play(): see applyTrackSpeed
+                            val sp = trackSpeed
+                            mainHandler.post {
+                                if (myGen == playThreadGen && isPlaying && cloudStream) {
+                                    audioStarted = true
+                                    logDbg("playing (server stream) sr=$sr speed=$sp")
+                                    publishState(); updatePlaybackState(); updateNotification()
+                                }
+                            }
+                        }
+                        if (skipFrames < 0) skipFrames = fromMs.toLong() * sampleRate / 1000
+                        val chunkFrames = chunk.size / frameBytes
+                        var off = 0
+                        if (skipFrames > 0) {
+                            val sk = minOf(skipFrames, chunkFrames.toLong())
+                            skipFrames -= sk
+                            paraFrames += sk
+                            off = (sk * frameBytes).toInt()
+                        }
+                        if (off < chunk.size && !marked) {
+                            marked = true
+                            synchronized(cloudMarks) {
+                                cloudMarks.add(CloudMark(
+                                    (writtenFrames * 1000 / sampleRate).toInt(), block, segPara,
+                                    (paraFrames * 1000 / sampleRate).toInt()
+                                ))
+                            }
+                        }
+                        while (off < chunk.size && myGen == playThreadGen) {
+                            val w = t.write(chunk, off, chunk.size - off)
+                            if (w <= 0) return@decodeOpusStream false
+                            off += w
+                            writtenFrames += w / frameBytes
+                            paraFrames += w / frameBytes
+                        }
+                        // highlight whatever is actually audible
+                        val pos = trackPositionMs()
+                        val m = synchronized(cloudMarks) { cloudMarks.lastOrNull { it.startMs <= pos } }
+                        if (m != null && m.block != lastBlock) {
+                            lastBlock = m.block
+                            mainHandler.post {
+                                if (myGen == playThreadGen && isPlaying && cloudStream) {
+                                    currentIndex = m.block
+                                    markParagraphStart()
+                                    articleId?.let { app.repository.saveTtsPositionLocal(it, m.block) }
+                                    publishState(); updateNotification()
+                                }
+                            }
+                        }
+                        myGen == playThreadGen
+                    }
+                    cloudSegFile(myGen, k).delete()
+                    if (myGen != playThreadGen) break
+                    if (!done) {
+                        mainHandler.post { if (myGen == playThreadGen && isPlaying && cloudStream) cloudFallback("segment $k undecodable") }
+                        return@Thread
+                    }
+                    k++
+                }
+                // the last segment is written: let it play out, then finish
+                val t = track
+                if (t != null && myGen == playThreadGen && k >= segParas.size) {
+                    val framesToDrain = headFramesToDrain(writtenFrames)
+                    val deadline = System.currentTimeMillis() + (framesToDrain * 1000L / trackSampleRate) + 2000
+                    while (myGen == playThreadGen &&
+                        (t.playbackHeadPosition.toLong() and 0xFFFFFFFFL) < framesToDrain &&
+                        System.currentTimeMillis() < deadline
+                    ) {
+                        val pos = trackPositionMs()
+                        val m = synchronized(cloudMarks) { cloudMarks.lastOrNull { it.startMs <= pos } }
+                        if (m != null && m.block != lastBlock) {
+                            lastBlock = m.block
+                            mainHandler.post {
+                                if (myGen == playThreadGen && isPlaying && cloudStream) {
+                                    currentIndex = m.block
+                                    markParagraphStart()
+                                    articleId?.let { app.repository.saveTtsPositionLocal(it, m.block) }
+                                    publishState(); updateNotification()
+                                }
+                            }
+                        }
+                        Thread.sleep(40)
+                    }
+                    if (myGen == playThreadGen) mainHandler.post {
+                        if (myGen == playThreadGen && isPlaying && cloudStream) {
+                            logDbg("server stream complete ($writtenFrames frames)")
+                            handleArticleComplete()
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                mainHandler.post {
+                    if (myGen == playThreadGen && isPlaying && cloudStream) cloudFallback("error ${e.message}")
+                }
+            } finally {
+                pool.shutdownNow()
+                for (j in fetches.keys) cloudSegFile(myGen, j).delete()
+                // As in the opus path: a track a pause didn't get to release goes here.
+                if (audioTrack !== track) runCatching { track?.pause(); track?.flush(); track?.release() }
+            }
+        }.also { it.isDaemon = true; it.start() }
+    }
+
+    /**
+     * Decode a small Ogg Opus file (one streamed segment), handing each piece
+     * of 16-bit PCM to [onPcm] (bytes, sample rate, channels) as it comes out;
+     * [onPcm] returns false to stop. True when the whole file was decoded.
+     */
+    private fun decodeOpusStream(file: java.io.File, onPcm: (ByteArray, Int, Int) -> Boolean): Boolean {
+        var extractor: android.media.MediaExtractor? = null
+        var codec: android.media.MediaCodec? = null
+        return try {
+            val ex = android.media.MediaExtractor().apply { setDataSource(file.absolutePath) }
+            extractor = ex
+            val trackIdx = (0 until ex.trackCount).firstOrNull {
+                ex.getTrackFormat(it).getString(android.media.MediaFormat.KEY_MIME)?.startsWith("audio/") == true
+            } ?: return false
+            val format = ex.getTrackFormat(trackIdx)
+            ex.selectTrack(trackIdx)
+            var sampleRate = format.getInteger(android.media.MediaFormat.KEY_SAMPLE_RATE)
+            var channels = format.getInteger(android.media.MediaFormat.KEY_CHANNEL_COUNT)
+            val c = android.media.MediaCodec.createDecoderByType(format.getString(android.media.MediaFormat.KEY_MIME)!!)
+            codec = c
+            c.configure(format, null, null, 0)
+            c.start()
+            val info = android.media.MediaCodec.BufferInfo()
+            var inEos = false
+            while (true) {
+                // Keep the decoder fed without sitting on either side: an
+                // input wait only when there's nothing to drain.
+                if (!inEos) {
+                    val inIdx = c.dequeueInputBuffer(2_000)
+                    if (inIdx >= 0) {
+                        val sz = ex.readSampleData(c.getInputBuffer(inIdx)!!, 0)
+                        if (sz < 0) {
+                            c.queueInputBuffer(inIdx, 0, 0, 0, android.media.MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inEos = true
+                        } else {
+                            c.queueInputBuffer(inIdx, 0, sz, ex.sampleTime, 0)
+                            ex.advance()
+                        }
+                    }
+                }
+                val outIdx = c.dequeueOutputBuffer(info, if (inEos) 10_000 else 2_000)
+                if (outIdx == android.media.MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    // What the decoder actually puts out (Opus decodes at 48 kHz).
+                    val of = c.outputFormat
+                    sampleRate = of.getInteger(android.media.MediaFormat.KEY_SAMPLE_RATE)
+                    channels = of.getInteger(android.media.MediaFormat.KEY_CHANNEL_COUNT)
+                } else if (outIdx >= 0) {
+                    var keepGoing = true
+                    if (info.size > 0) {
+                        val buf = c.getOutputBuffer(outIdx)!!
+                        val chunk = ByteArray(info.size)
+                        buf.position(info.offset)
+                        buf.get(chunk)
+                        keepGoing = onPcm(chunk, sampleRate, channels)
+                    }
+                    c.releaseOutputBuffer(outIdx, false)
+                    if (!keepGoing) return false
+                    if (info.flags and android.media.MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return true
+                }
+            }
+            @Suppress("UNREACHABLE_CODE")
+            false
+        } catch (e: Exception) {
+            logDbg("segment decode failed: ${e.message}")
+            false
+        } finally {
+            runCatching { codec?.stop() }; runCatching { codec?.release() }
+            runCatching { extractor?.release() }
+        }
     }
 
     /** Play the downloaded server audio, decoding Opus when needed. */

@@ -244,15 +244,16 @@ fun SettingsScreen(onBack: () -> Unit) {
             Text("Text to speech", style = MaterialTheme.typography.titleMedium)
 
             // Server voice (Kokoro) — higher-quality audio synthesized on the
-            // server and streamed to the app; falls back to the device engine
-            // when audio isn't ready yet (and asks the server to generate it).
+            // server and streamed to the app segment by segment as it plays;
+            // falls back to the device engine when the server can't be reached.
             var serverVoice by remember { mutableStateOf(settings.useServerVoice) }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Server voice (Kokoro)", style = MaterialTheme.typography.bodyLarge)
                     Text(
-                        "Higher-quality neural voice, synthesized on the server. " +
-                            "Falls back to the device voice while audio is being prepared.",
+                        "Higher-quality neural voice, synthesized on the server and " +
+                            "streamed as it plays. Needs a connection; falls back to the " +
+                            "device voice without one.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -262,25 +263,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                     settings.useServerVoice = it
                 })
             }
-            if (serverVoice) {
-                var waitServer by remember { mutableStateOf(settings.waitForServerVoice) }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Always wait for server voice", style = MaterialTheme.typography.bodyLarge)
-                        Text(
-                            "When the neural audio isn't ready yet, wait for it to finish " +
-                                "generating instead of using the device voice. Play may pause for " +
-                                "a bit while it prepares.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Switch(checked = waitServer, onCheckedChange = {
-                        waitServer = it
-                        settings.waitForServerVoice = it
-                    })
-                }
-            } else {
+            if (!serverVoice) {
                 Text(
                     "With server voice off, the engine and voice below are used.",
                     style = MaterialTheme.typography.bodySmall,

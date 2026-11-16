@@ -350,8 +350,59 @@ class ApiClient(private val settings: Settings) {
 
     /** GET /api/articles/{id}/audio — status + per-paragraph offsets. Also asks
      *  the server to start generating if it isn't cached yet. */
-    suspend fun audioMeta(articleId: String): AudioMeta? = try {
-        val o = JSONObject(execute(builder("/api/articles/$articleId/audio").get().build()))
+    /** The article as the server will stream it: segment k speaks server
+     *  paragraph [segments][k]. [version] names those exact texts. */
+    class AudioSegments(val version: String, val paragraphs: Int, val segments: IntArray)
+
+    /** GET /api/articles/{id}/audio/segments — null when it can't be streamed. */
+    suspend fun audioSegments(articleId: String): AudioSegments? = try {
+        val o = JSONObject(execute(builder("/api/articles/$articleId/audio/segments").get().build()))
+        val arr = o.getJSONArray("segments")
+        AudioSegments(
+            version = o.getString("version"),
+            paragraphs = o.optInt("paragraphs", 0),
+            segments = IntArray(arr.length()) { arr.getInt(it) }
+        ).takeIf { it.segments.isNotEmpty() && it.version.isNotBlank() }
+    } catch (_: Exception) {
+        null
+    }
+
+    // The server makes a segment on request, possibly behind the ones it is
+    // already making ahead, so a segment can take a while to answer.
+    private val segmentClient by lazy {
+        client.newBuilder().readTimeout(150, TimeUnit.SECONDS).build()
+    }
+
+    /**
+     * GET /api/articles/{id}/audio/seg/{k}?v= — one streamed segment (Ogg Opus)
+     * to [dest]. BLOCKING: for the player's download threads. Retries a failed
+     * fetch; false when it never came (or the article changed: 409).
+     */
+    fun downloadAudioSegment(articleId: String, version: String, k: Int, dest: java.io.File): Boolean {
+        for (attempt in 1..3) {
+            try {
+                val req = builder("/api/articles/$articleId/audio/seg/$k?v=$version").get().build()
+                segmentClient.newCall(req).execute().use { r ->
+                    if (r.code == 409 || r.code == 404) return false // won't change on retry
+                    if (r.isSuccessful) {
+                        val body = r.body ?: return@use
+                        dest.outputStream().use { out -> body.byteStream().copyTo(out) }
+                        if (dest.length() > 0) return true
+                    }
+                }
+            } catch (_: Exception) {
+                // network blip: retry
+            }
+            dest.delete()
+            if (Thread.currentThread().isInterrupted) return false
+            try { Thread.sleep(1500L * attempt) } catch (_: InterruptedException) { return false }
+        }
+        return false
+    }
+
+    /** [peek]: only ask whether the whole-article audio is made; don't start making it. */
+    suspend fun audioMeta(articleId: String, peek: Boolean = false): AudioMeta? = try {
+        val o = JSONObject(execute(builder("/api/articles/$articleId/audio" + if (peek) "?peek=1" else "").get().build()))
         val arr = o.optJSONArray("paragraphOffsetsMs")
         val offsets = IntArray(arr?.length() ?: 0) { arr!!.getInt(it) }
         AudioMeta(

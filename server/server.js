@@ -35,6 +35,7 @@ const epub = require('./epub');
 const transcribe = require('./transcribe');
 const feeds = require('./feeds');
 const tts = require('./tts');
+const ttsStream = require('./ttsstream');
 const inbound = require('./inbound');
 const skip = require('./skip');
 const { emailToCleanHtml } = require('./email');
@@ -169,6 +170,7 @@ const store = open(DATA_DIR);
 // stream at a time) so a burst of saves doesn't hammer the provider.
 const AUDIO_DIR = path.join(DATA_DIR, 'audio');
 fs.mkdirSync(AUDIO_DIR, { recursive: true });
+ttsStream.init(AUDIO_DIR);
 const audioFile = (id, ext) => path.join(AUDIO_DIR, `${id}.${ext}`);
 const audioMetaFile = (id) => path.join(AUDIO_DIR, `${id}.json`);
 const readAudioMeta = (id) => {
@@ -1863,6 +1865,33 @@ const server = http.createServer(async (req, res) => {
       return sendFileRange(req, res, file, EPISODE_TYPES[ext] || 'application/octet-stream');
     }
 
+    // ---- the server voice, streamed: segment list, then each segment on demand
+    if (req.method === 'GET' && parts.length >= 5 && parts[1] === 'articles' && parts[3] === 'audio'
+        && (parts[4] === 'segments' || (parts[4] === 'seg' && parts.length === 6))) {
+      if (!tts.enabled()) return json(res, 503, { error: 'server TTS not configured' });
+      if (parts[4] === 'segments') {
+        const a = store.getArticle(parts[2], user.id);
+        if (!a) return json(res, 404, { error: 'article not found' });
+        const plan = ttsStream.planFor(a);
+        if (!plan.segments.length) return json(res, 422, { error: 'no speakable text' });
+        return json(res, 200, {
+          version: plan.version, paragraphs: plan.paragraphs, segments: plan.segments.map((s) => s.p),
+        });
+      }
+      const k = parseInt(parts[5].replace(/\.opus$/, ''), 10);
+      const plan = ttsStream.cachedPlan(parts[2], url.searchParams.get('v') || '', () => store.getArticle(parts[2], user.id));
+      if (!plan) return json(res, 409, { error: 'article changed; fetch the segment list again' });
+      if (!(k >= 0 && k < plan.segments.length)) return json(res, 404, { error: 'no such segment' });
+      try {
+        const file = await ttsStream.segment(plan, k);
+        const buf = fs.readFileSync(file);
+        res.writeHead(200, { 'Content-Type': 'audio/ogg', 'Content-Length': buf.length, 'Cache-Control': 'private, max-age=86400' });
+        return res.end(buf);
+      } catch (e) {
+        return json(res, 502, { error: `synthesis failed: ${e.message}` });
+      }
+    }
+
     // ---- server-synthesized audio for an article
     const audioMatch = parts.length === 4 && parts[1] === 'articles' &&
       (parts[3] === 'audio' || parts[3] === 'audio.wav' || parts[3] === 'audio.opus');
@@ -1877,6 +1906,9 @@ const server = http.createServer(async (req, res) => {
           const meta = readAudioMeta(a.id);
           return json(res, 200, { ready: true, ...meta });
         }
+        // ?peek=1: just asking whether it's made (a phone that will stream it
+        // otherwise) — don't start making the whole thing.
+        if (url.searchParams.get('peek') === '1') return json(res, 200, { ready: false, enabled: tts.enabled(), queued: false, stream: true });
         const queued = enqueueTts(a.id, user.id);
         const p = ttsProgress.get(a.id);
         return json(res, 200, { ready: false, enabled: tts.enabled(), queued, ...(p ? { progress: p } : {}) });
