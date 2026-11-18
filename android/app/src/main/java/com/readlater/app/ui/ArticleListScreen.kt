@@ -339,6 +339,12 @@ fun ArticleListScreen(
     val downloadedShown = remember(processedShown, storedKeys) {
         processedShown.filter { repo.isEpisodeStored(storedKeys, it) }
     }
+    // The Processed tab leaves out what's already in Downloaded; the show
+    // view (showItems) still lists every processed episode.
+    val processedTabShown = remember(processedShown, downloadedShown) {
+        val stored = downloadedShown.map { it.id }.toSet()
+        processedShown.filter { it.id !in stored }
+    }
     // Shows with something recent first: a new episode, else a processed one.
     val showsOrdered = remember(podcasts, articles, showOf) {
         val latest = mutableMapOf<String, Long>()
@@ -399,7 +405,7 @@ fun ArticleListScreen(
             !podcastPane -> articles
             showFilter != null -> showItems.mapNotNull { (it as? ShowItem.Processed)?.article }
             podcastList == PodcastList.DOWNLOADED -> downloadedShown
-            else -> processedShown
+            else -> processedTabShown
         }
         repo.playQueue = onScreen.map { it.id }
         onOpenArticle(id)
@@ -863,7 +869,7 @@ fun ArticleListScreen(
                     PodcastList.entries.forEach { l ->
                         val n = when (l) {
                             PodcastList.NEW -> waitingShown.size
-                            PodcastList.PROCESSED -> processedShown.size
+                            PodcastList.PROCESSED -> processedTabShown.size
                             PodcastList.DOWNLOADED -> downloadedShown.size
                         }
                         FilterChip(
@@ -1069,7 +1075,7 @@ fun ArticleListScreen(
                         }
                     }
                 } else {
-                    val list = if (podcastList == PodcastList.DOWNLOADED) downloadedShown else processedShown
+                    val list = if (podcastList == PodcastList.DOWNLOADED) downloadedShown else processedTabShown
                     if (list.isEmpty()) {
                         PodcastEmptyNote(
                             if (podcastList == PodcastList.DOWNLOADED) "Nothing downloaded" else "No processed episodes",

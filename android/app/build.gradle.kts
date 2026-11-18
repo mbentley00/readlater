@@ -43,8 +43,8 @@ android {
         create("podcasts") {
             dimension = "app"
             applicationId = "com.readlater.podcasts"
-            versionCode = 7
-            versionName = "1.6"
+            versionCode = 8
+            versionName = "1.7"
             buildConfigField("boolean", "PODCAST_APP", "true")
             buildConfigField("String", "SIBLING_PACKAGE", "\"com.readlater.app\"")
             buildConfigField("String", "APK_NAME", "\"podcasts\"")

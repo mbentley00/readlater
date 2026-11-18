@@ -53,7 +53,8 @@ import com.readlater.app.data.WaitingEpisode
  * The Podcasts tab's lists, Pocket Casts-style:
  *  - NEW: episodes a show published that are not processed yet (only shows
  *    with auto-processing off have any). Process or archive them here.
- *  - PROCESSED: episodes transcribed on the server, ready to read or play.
+ *  - PROCESSED: episodes transcribed on the server, ready to read or play,
+ *    whose audio is not on this phone yet.
  *  - DOWNLOADED: the processed ones whose audio is on this phone.
  * Picking a show swaps these for one combined list (see ShowEpisodeRow) that
  * also holds its back catalogue, read from the feed.
