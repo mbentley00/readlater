@@ -360,6 +360,23 @@ function paragraphsToHtml(paras, durationS) {
 const unescapeText = (s) => String(s).replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
 
 /**
+ * A transcript's preview line: its opening words with the ads left out, so
+ * an episode's card doesn't read "This episode is brought to you by…".
+ * Works on the stored HTML (ad paragraphs carry data-ad-end). "" when
+ * there is nothing but ads.
+ */
+function transcriptExcerpt(html, max = 300) {
+  let out = '';
+  for (const m of String(html || '').matchAll(/<p\b([^>]*)>([\s\S]*?)<\/p>/g)) {
+    if (/\bdata-ad-end=/.test(m[1])) continue;
+    const text = unescapeText(m[2].replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim();
+    if (text) out += (out ? ' ' : '') + text;
+    if (out.length >= max) break;
+  }
+  return out.slice(0, max);
+}
+
+/**
  * Sentences back out of a stored transcript, for re-structuring one whose
  * audio is long gone. Only paragraph starts survive, so each sentence is timed
  * by where its text falls between its paragraph's start and the next one's —
@@ -461,4 +478,5 @@ module.exports = {
   enabled, transcribeToArticle, probeTags, extractCover, audioMeta, PLACEHOLDER_TITLE,
   segmentsToParagraphs, segmentsToTimedParagraphs, paragraphsToHtml, textToParagraphs, PARA_MAX,
   sentencesToParagraphsAt, adSpans, sentencesFromTranscriptHtml, restructureTranscriptHtml, MIN_AD_S,
+  transcriptExcerpt,
 };

@@ -6,6 +6,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.UUID
 
@@ -129,11 +130,48 @@ class Repository(
         synchronized(settings) { settings.autoDownloadIds = settings.autoDownloadIds + articleId }
     }
 
-    fun autoDownloadIds(): Set<String> = settings.autoDownloadIds
+    /** The episode's server stub until its transcript replaces it. */
+    private fun ArticleEntity.transcribing() = excerpt == "Transcribing…"
 
-    fun clearAutoDownload(articleId: String) {
-        synchronized(settings) { settings.autoDownloadIds = settings.autoDownloadIds - articleId }
+    /**
+     * Episodes whose audio should come down to the phone now:
+     *  - ones processed from the Podcasts tab (any network: you asked), and
+     *  - on [unmetered] networks, any episode that has finished processing
+     *    since the last pass (new auto-processed or shared ones included).
+     * Episodes already on the phone are marked done along the way, and an
+     * episode is done for good once its audio has been here, so deleting it
+     * doesn't bring it back.
+     */
+    suspend fun episodesToAutoDownload(unmetered: Boolean): List<ArticleEntity> = withContext(Dispatchers.IO) {
+        val episodes = articleDao.inboxOnce().filter { it.isPodcast() }
+        val stored = podcasts.storedKeys()
+        synchronized(settings) {
+            val ids = episodes.map { it.id }.toSet()
+            val finished = episodes.filter { !it.transcribing() }
+            // First pass: what's already finished counts as dealt with.
+            var seen = settings.autoDownloadSeen ?: finished.map { it.id }.toSet()
+            var queued = settings.autoDownloadIds
+            val onPhone = episodes.filter { isEpisodeStored(stored, it) }.map { it.id }.toSet()
+            seen = (seen + onPhone).intersect(ids) // archived ones drop out
+            queued = queued - onPhone
+            settings.autoDownloadSeen = seen
+            settings.autoDownloadIds = queued
+            episodes.filter {
+                it.id !in onPhone && (it.id in queued || (unmetered && !it.transcribing() && it.id !in seen))
+            }
+        }
     }
+
+    private fun markAutoDownloaded(articleId: String) {
+        synchronized(settings) {
+            settings.autoDownloadIds = settings.autoDownloadIds - articleId
+            settings.autoDownloadSeen = settings.autoDownloadSeen.orEmpty() + articleId
+        }
+    }
+
+    /** Episodes being downloaded in this process, so the list screen and the
+     *  background job never fetch the same one twice at once. */
+    private val downloadingNow = java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
     /** A show's back catalogue: every episode its feed lists, marked by state. */
     suspend fun feedBacklog(feedId: String): Result<List<BacklogEpisode>> = withContext(Dispatchers.IO) {
@@ -174,6 +212,15 @@ class Repository(
      * Unlike pressing play, this goes ahead on mobile data — you asked.
      */
     suspend fun downloadEpisodeAudio(a: ArticleEntity): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!downloadingNow.add(a.id)) return@withContext Result.success(Unit) // already under way
+        try {
+            downloadEpisodeAudioNow(a).onSuccess { markAutoDownloaded(a.id) }
+        } finally {
+            downloadingNow.remove(a.id)
+        }
+    }
+
+    private suspend fun downloadEpisodeAudioNow(a: ArticleEntity): Result<Unit> =
         runCatching {
             val spool = podcasts.spoolFile()
             try {
@@ -188,7 +235,6 @@ class Repository(
                 if (spool.exists()) spool.delete()
             }
         }
-    }
 
     /** Free the space: drop the episode's audio from the phone (it stays processed). */
     fun removeEpisodeAudio(a: ArticleEntity) = podcasts.delete(a.id, a.url)
@@ -319,7 +365,13 @@ class Repository(
      * 4. on full syncs only, delete local articles gone from the server;
      * 5. fetch bodies for inbox articles whose html is missing or stale.
      */
-    suspend fun syncNow(fullAsked: Boolean = false): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun syncNow(fullAsked: Boolean = false): Result<Unit> =
+        // One at a time: the background episode job syncs too (EpisodeDownloadJob).
+        syncLock.withLock { syncNowUnlocked(fullAsked) }
+
+    private val syncLock = kotlinx.coroutines.sync.Mutex()
+
+    private suspend fun syncNowUnlocked(fullAsked: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
         // One full pull after the update that started reading the server's
         // archive dates, so rows that haven't changed since get theirs too.
         val full = fullAsked || !settings.archiveDatesPulled

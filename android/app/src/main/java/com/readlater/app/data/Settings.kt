@@ -124,6 +124,16 @@ class Settings(context: Context) {
         get() = prefs.getStringSet(KEY_AUTO_DOWNLOAD, emptySet()).orEmpty().toSet()
         set(value) { prefs.edit().putStringSet(KEY_AUTO_DOWNLOAD, value).apply() }
 
+    /** Finished episodes the Wi-Fi auto-download has already dealt with
+     *  (downloaded, or on the phone some other way), so audio you delete
+     *  doesn't come back. Unset (null) until the first pass, which takes
+     *  everything already finished as dealt with rather than downloading
+     *  the whole back list at once. */
+    var autoDownloadSeen: Set<String>?
+        get() = if (prefs.contains(KEY_AUTO_DOWNLOAD_SEEN))
+            prefs.getStringSet(KEY_AUTO_DOWNLOAD_SEEN, emptySet()).orEmpty().toSet() else null
+        set(value) { prefs.edit().putStringSet(KEY_AUTO_DOWNLOAD_SEEN, value ?: emptySet()).apply() }
+
     var cachedPodcastsJson: String
         get() = prefs.getString(KEY_CACHED_PODCASTS, "").orEmpty()
         set(value) { prefs.edit().putString(KEY_CACHED_PODCASTS, value).apply() }
@@ -187,6 +197,7 @@ class Settings(context: Context) {
         const val KEY_CACHED_VIEWS = "cached_views_json"
         const val KEY_CACHED_PODCASTS = "cached_podcasts_json"
         const val KEY_AUTO_DOWNLOAD = "auto_download_ids"
+        const val KEY_AUTO_DOWNLOAD_SEEN = "auto_download_seen"
         const val KEY_LIST_SORT = "list_sort"
         const val KEY_LAST_ARTICLE = "last_article_id"
         const val KEY_TTS_ENGINE = "tts_engine"

@@ -472,7 +472,8 @@ async function pumpStt() {
           title,
           byline: a.byline,
           siteName: a.siteName,
-          excerpt: sanitizeString(r.textContent.replace(/\s+/g, ' ').trim(), 300),
+          excerpt: sanitizeString(transcribe.transcriptExcerpt(r.html)
+            || r.textContent.replace(/\s+/g, ' ').trim(), 300),
           html: r.html,
           textContent: r.textContent.slice(0, 500000),
           updatedAt: Date.now(),
@@ -1946,7 +1947,9 @@ const server = http.createServer(async (req, res) => {
         const r = await transcribe.restructureTranscriptHtml(a.html);
         if (!r) return json(res, 200, { ok: false, reason: 'transcript restructuring is not available' });
         store.updateArticleContent(a.id, withSkipRules(user.id, {
-          title: a.title, byline: a.byline, siteName: a.siteName, excerpt: a.excerpt,
+          title: a.title, byline: a.byline, siteName: a.siteName,
+          // The ads may have moved, so the preview is taken afresh without them.
+          excerpt: transcribe.transcriptExcerpt(r.html) || a.excerpt,
           html: r.html, textContent: r.textContent, updatedAt: Date.now(),
         }, a.url));
         store.patchArticle(a.id, { readParagraph: 0, ttsParagraph: 0, updatedAt: Date.now() });

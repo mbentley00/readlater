@@ -989,6 +989,33 @@ function open(dataDir) {
   /** Which table a list reads its rows from (see article_meta above). */
   const listTable = () => (metaReady ? 'article_meta' : 'articles');
 
+  // Episode previews used to be the transcript's first words, which are
+  // often an ad ("This episode is brought to you by…"). Retake them without
+  // the ad paragraphs. Only transcripts (audio: urls, a few hundred rows) are
+  // read, and updatedAt is bumped so phones pick the new preview up.
+  if (sqlite.pragma('user_version', { simple: true }) < 6) {
+    const { transcriptExcerpt } = require('./transcribe');
+    const rids = metaReady
+      ? sqlite.prepare("SELECT rid FROM article_meta WHERE url LIKE 'audio:%'").all().map((r) => r.rid)
+      : sqlite.prepare("SELECT rowid AS rid FROM articles WHERE url LIKE 'audio:%'").all().map((r) => r.rid);
+    const get = sqlite.prepare('SELECT excerpt, html FROM articles WHERE rowid = ?');
+    const upd = sqlite.prepare('UPDATE articles SET excerpt = ?, updatedAt = ? WHERE rowid = ?');
+    const now = Date.now();
+    let fixed = 0;
+    sqlite.transaction(() => {
+      for (const rid of rids) {
+        const a = get.get(rid);
+        if (!a || !/data-ad-end=/.test(a.html || '')) continue;
+        const excerpt = transcriptExcerpt(a.html);
+        if (!excerpt || excerpt === a.excerpt) continue;
+        upd.run(excerpt, now, rid);
+        fixed++;
+      }
+    })();
+    sqlite.pragma('user_version = 6');
+    if (fixed) console.log(`episodes: took the ads out of ${fixed} preview(s)`);
+  }
+
   migrateLegacyJson(sqlite, dataDir);
 
   const S = {}; // prepared statements

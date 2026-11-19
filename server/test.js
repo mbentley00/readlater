@@ -2597,6 +2597,14 @@ function testTranscriptShaping() {
   assert.strictEqual(paragraphsToHtml([{ text: 'Buy socks.', start: 50, adEnd: 100 }], 400),
     '<p data-t="50.00" data-ad-end="100.00" data-dur="400.00">Buy socks.</p>');
 
+  // An episode's preview skips its ads.
+  const { transcriptExcerpt } = require('./transcribe');
+  assert.strictEqual(transcriptExcerpt(
+    '<p data-t="0.00" data-ad-end="30.00" data-dur="400.00">Brought to you by socks.</p>\n'
+    + '<p data-t="30.00">Welcome &amp; hello.</p>\n<p data-t="40.00">Today: tea.</p>'), 'Welcome & hello. Today: tea.');
+  assert.strictEqual(transcriptExcerpt('<p data-t="0.00">' + 'x'.repeat(400) + '</p>').length, 300, 'capped');
+  assert.strictEqual(transcriptExcerpt('<p data-t="0.00" data-ad-end="9.00">Ad.</p>'), '', 'all ads: nothing');
+
   // An old transcript back into timed sentences, words untouched.
   const back = sentencesFromTranscriptHtml('<p data-t="0.00">One here. Two &amp; three.</p>\n<p data-t="20.00">Four.</p>', 30);
   assert.deepStrictEqual(back.sentences.map((s) => s.text), ['One here.', 'Two & three.', 'Four.']);

@@ -43,6 +43,15 @@ interface ArticleDao {
     )
     suspend fun allArticlesOnce(): List<ArticleEntity>
 
+    /** One-shot inbox rows (no bodies), for the episode auto-download pass. */
+    @Query(
+        "SELECT id, url, title, byline, siteName, excerpt, NULL AS html, savedAt, updatedAt, " +
+            "archived, favorite, readParagraph, dirty, wordCount, paragraphCount, ttsParagraph, " +
+            "imageUrl, publishedAt, problem, problemDetail, audioUrl FROM articles " +
+            "WHERE archived = 0 AND problem = 0"
+    )
+    suspend fun inboxOnce(): List<ArticleEntity>
+
     /** Saves that didn't really work (a 403, a consent wall, a page that never
      *  parsed) — flagged by the server, kept out of the lists above. */
     @Query(

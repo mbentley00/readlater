@@ -104,6 +104,8 @@ class ReadLaterApp : Application() {
         super.onCreate()
         // File-backed so the log outlives a process kill (see TtsService.logDbg).
         com.readlater.app.tts.TtsService.initDebugLog(this)
+        // Hark downloads finished episodes in the background on Wi-Fi.
+        if (BuildConfig.PODCAST_APP) runCatching { EpisodeDownloadJob.schedule(this) }
     }
 
     val database: AppDatabase by lazy {

@@ -61,6 +61,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.collectAsState
@@ -176,6 +177,7 @@ fun ArticleListScreen(
         if (podcastApp) null
         else context.packageManager.getLaunchIntentForPackage(com.readlater.app.BuildConfig.SIBLING_PACKAGE)
     }
+    val autoDownloadHere = podcastsTab && earshotLaunch == null
     var selectedViewId by rememberSaveable { mutableStateOf<String?>(null) }
     var views by remember { mutableStateOf(repo.cachedViews()) }
     val selectedView = remember(views, selectedViewId) { views.firstOrNull { it.id == selectedViewId } }
@@ -487,28 +489,25 @@ fun ArticleListScreen(
         }
     }
 
-    fun downloadAudio(a: ArticleEntity) {
+    fun downloadAudio(a: ArticleEntity, quiet: Boolean = false) {
         if (a.id in downloading) return
         downloading = downloading + a.id
         scope.launch {
             val r = repo.downloadEpisodeAudio(a)
             downloading = downloading - a.id
             storedKeys = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { repo.storedEpisodeKeys() }
-            r.onFailure { snackbarHostState.showSnackbar("Download failed: ${it.message ?: "unknown error"}") }
+            if (!quiet) r.onFailure { snackbarHostState.showSnackbar("Download failed: ${it.message ?: "unknown error"}") }
         }
     }
 
-    // Episodes processed here download as soon as they sync: processing one
-    // is asking for it, so it should end up on the phone.
-    LaunchedEffect(articles, podcastsTab) {
-        if (!podcastsTab) return@LaunchedEffect
-        val want = repo.autoDownloadIds()
-        if (want.isEmpty()) return@LaunchedEffect
-        val stored = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { repo.storedEpisodeKeys() }
-        articles.filter { it.id in want }.forEach { a ->
-            repo.clearAutoDownload(a.id)
-            if (!repo.isEpisodeStored(stored, a)) downloadAudio(a)
-        }
+    // Episodes come down to the phone on their own: ones processed here as
+    // soon as they sync (processing one is asking for it), and on Wi-Fi any
+    // episode that finishes processing. Only in the app that shows podcasts
+    // (Hark, or Earmark when Hark isn't installed), so they aren't stored twice.
+    LaunchedEffect(articles, autoDownloadHere) {
+        if (!autoDownloadHere) return@LaunchedEffect
+        repo.episodesToAutoDownload(unmetered = !com.readlater.app.EpisodeDownloadJob.isMetered(context))
+            .forEach { downloadAudio(it, quiet = true) }
     }
 
     // Saved views come from the server; offline we just don't show new ones.
@@ -542,6 +541,21 @@ fun ArticleListScreen(
         if (app.settings.serverUrl.isNotBlank()) {
             sync(showErrors = false)
         }
+    }
+
+    // Coming back to the app with the podcasts showing: sync, so episodes
+    // that finished meanwhile appear (and download, on Wi-Fi — see above).
+    val lifecycleOwner = androidx.compose.ui.platform.LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, autoDownloadHere) {
+        var started = false
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event != androidx.lifecycle.Lifecycle.Event.ON_START) return@LifecycleEventObserver
+            // The first start is the open above, which syncs already.
+            if (started && autoDownloadHere && app.settings.serverUrl.isNotBlank()) sync(showErrors = false)
+            started = true
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     if (sleepOpen) SleepModeDialog(repo = repo, onDismiss = { sleepOpen = false })
