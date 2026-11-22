@@ -593,7 +593,13 @@ fun ArticleListScreen(
                         TextField(
                             value = searchQuery,
                             onValueChange = { searchQuery = it },
-                            placeholder = { Text(if (podcastApp) "Search episodes" else "Search your library") },
+                            placeholder = {
+                                Text(
+                                    if (podcastApp) "Search episodes" else "Search library",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
                             singleLine = true,
                             colors = TextFieldDefaults.colors(
                                 focusedContainerColor = Color.Transparent,
