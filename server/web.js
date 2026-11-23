@@ -176,6 +176,9 @@ header.site .brand { font-weight:700; text-decoration:none; color:var(--fg); fon
 header.site nav { display:flex; flex-wrap:wrap; gap:.35rem .9rem; flex:1; }
 header.site nav a { text-decoration:none; color:var(--muted); font-size:.95rem; white-space:nowrap; }
 header.site nav a.active { color:var(--fg); font-weight:600; }
+header.site nav .nav-import { padding:0; border:0; background:none; color:var(--accent); font:inherit; font-size:.95rem; font-weight:600; white-space:nowrap; cursor:pointer; }
+header.site nav .nav-import:hover { text-decoration:underline; }
+header.site nav .nav-import:disabled { color:var(--muted); cursor:default; text-decoration:none; }
 header.site .who { color:var(--muted); font-size:.85rem; display:flex; align-items:center; gap:.6rem; }
 header.site .who form { margin:0; }
 /* Quick search, on every page. Sits between the nav (or the reader's own
@@ -442,7 +445,51 @@ document.addEventListener('keydown', (e) => {
   e.preventDefault(); // otherwise the "/" lands in the box
   box.focus();
   box.select();
-});`;
+});
+
+// Document import, from the nav on every page that has it: POST each file raw
+// and land on the inbox, where the new articles are. The server sniffs the
+// format from the bytes, so nothing here has to work out which is which.
+const docBtn = document.getElementById('import-doc');
+const docFile = document.getElementById('doc-file');
+
+async function importDocs(files) {
+  const list = [...files];
+  if (!list.length || !docBtn) return;
+  docBtn.disabled = true;
+  const failed = [];
+  let done = 0;
+  // One at a time: parsing is synchronous on a single-threaded server, so
+  // firing a dozen books at once would just queue them while blocking
+  // everything else the server has to answer.
+  for (const f of list) {
+    docBtn.textContent = list.length > 1
+      ? 'Importing ' + (done + 1) + ' of ' + list.length + '…'
+      : 'Importing…';
+    try {
+      const res = await fetch('/api/import/file?filename=' + encodeURIComponent(f.name), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: f,
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        failed.push(f.name + ' — ' + (err.error || res.status));
+      }
+    } catch (e) {
+      failed.push(f.name + ' — ' + e.message);
+    }
+    done++;
+  }
+  docBtn.disabled = false;
+  docBtn.textContent = 'Import';
+  docFile.value = ''; // so re-picking the same file fires 'change'
+  if (failed.length) alert('Could not import:\\n\\n' + failed.join('\\n'));
+  if (failed.length < list.length) location.href = '/';
+}
+
+if (docBtn) docBtn.addEventListener('click', () => docFile.click());
+if (docFile) docFile.addEventListener('change', () => importDocs(docFile.files));`;
 
 function page({ title, body, user, active = '', nonce = '', script = '', articleCsp = false, headerExtra = '', brandLink = true, noindex = false, bodyClass = '', headScript = '', searchQ = '' }) {
   const nav = user ? `
@@ -454,6 +501,9 @@ function page({ title, body, user, active = '', nonce = '', script = '', article
       <a href="/highlights" class="${active === 'highlights' ? 'active' : ''}">Highlights</a>
       <a href="/highlights?sort=random" class="${active === 'highlights-random' ? 'active' : ''}">Random Highlights</a>
       <a href="/topics" class="${active === 'topics' ? 'active' : ''}" title="Find highlighted articles by what they are about, e.g. “eastern European history before 1900”">Topics</a>
+      <button type="button" id="import-doc" class="nav-import" title="Add a PDF or EPUB as an article; an audio file (a downloaded podcast episode) is transcribed into one">Import</button>
+      <input type="file" id="doc-file" multiple hidden
+        accept=".pdf,.epub,.mp3,.m4a,.aac,.ogg,.opus,.wav,.flac,application/pdf,application/epub+zip,audio/*">
     </nav>` : '<nav></nav>';
   const who = user ? `
     <div class="who">
@@ -924,16 +974,11 @@ ${!searching && !savedView ? `<div class="meta">${total.toLocaleString('en-US')}
 
   // Bulk-archive only makes sense on the inbox (not archive/favorites/search).
   const isInbox = !searching && !savedView && view !== 'archive' && view !== 'favorites';
-  const importBar = `
-<div class="importbar meta">
-  <button id="import-doc" class="act" title="PDF and EPUB import as-is; an audio file (a downloaded podcast episode) is transcribed into a readable article">Import PDF, EPUB or audio…</button>
-  ${isInbox ? '<button id="bulk-archive" class="act">Archive older than 1 year</button>' : ''}
-  <span id="import-status"></span>
-  <input type="file" id="doc-file" multiple
-    accept=".pdf,.epub,.mp3,.m4a,.aac,.ogg,.opus,.wav,.flac,application/pdf,application/epub+zip,audio/*" style="display:none">
-</div>`;
+  const bulkBar = isInbox
+    ? '<div class="importbar meta"><button id="bulk-archive" class="act">Archive older than 1 year</button></div>'
+    : '';
 
-  const body = searchForm + importBar + (list.length
+  const body = searchForm + bulkBar + (list.length
     ? `<ul class="articles">${items}</ul>${pager}`
     : `<div class="empty">${empty}</div>`);
 
@@ -1015,56 +1060,6 @@ if (bulkBtn) bulkBtn.addEventListener('click', async () => {
   alert('Archived ' + (d.archived || 0) + ' article(s) older than a year.');
   location.reload();
 });
-
-// Document import: pick PDFs/EPUBs (or drop them on the page), POST each raw,
-// reload to show the new articles. The server sniffs the format from the bytes,
-// so nothing here has to work out which is which.
-const docBtn = document.getElementById('import-doc');
-const docFile = document.getElementById('doc-file');
-const docStatus = document.getElementById('import-status');
-
-async function importDocs(files) {
-  const list = [...files];
-  if (!list.length) return;
-  if (docBtn) docBtn.disabled = true;
-  const failed = [];
-  let done = 0;
-  // One at a time: parsing is synchronous on a single-threaded server, so
-  // firing a dozen books at once would just queue them while blocking
-  // everything else the server has to answer.
-  for (const f of list) {
-    docStatus.textContent = list.length > 1
-      ? 'Importing ' + (done + 1) + ' of ' + list.length + ': ' + f.name + '…'
-      : 'Importing ' + f.name + '…';
-    try {
-      const res = await fetch('/api/import/file?filename=' + encodeURIComponent(f.name), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/octet-stream' },
-        body: f,
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        failed.push(f.name + ' — ' + (err.error || res.status));
-      }
-    } catch (e) {
-      failed.push(f.name + ' — ' + e.message);
-    }
-    done++;
-  }
-  if (docBtn) docBtn.disabled = false;
-  if (docFile) docFile.value = ''; // so re-picking the same file fires 'change'
-  // Reload when anything landed, so the new articles are actually visible; keep
-  // the failures on screen when nothing did.
-  if (failed.length < list.length) {
-    if (failed.length) alert('Some files could not be imported:\\n\\n' + failed.join('\\n'));
-    location.reload();
-  } else {
-    docStatus.textContent = 'Import failed: ' + failed.join('; ');
-  }
-}
-
-if (docBtn) docBtn.addEventListener('click', () => docFile.click());
-if (docFile) docFile.addEventListener('change', () => importDocs(docFile.files));
 
 // Drag a book anywhere onto the list to import it.
 document.addEventListener('dragover', (e) => {
