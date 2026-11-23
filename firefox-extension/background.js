@@ -212,8 +212,100 @@ async function postJson(path, payload) {
   return res.json().catch(() => ({}));
 }
 
+// ---------------------------------------------------------------- PDF tabs
+//
+// Firefox shows PDFs in its built-in viewer, a privileged page no extension can
+// inject into, so the usual live-DOM capture always fails there. Instead the
+// file itself is downloaded (with the browser's cookies, so PDFs behind a login
+// work) and sent to the server's PDF import.
+
+const PDF_ALL_SITES = { origins: ['<all_urls>'] };
+const PDF_MAX_BYTES = 50 * 1024 * 1024; // the server's IMPORT_MAX_BYTES
+
+const looksLikePdf = (url) => {
+  try {
+    const u = new URL(url);
+    return /^https?:$/.test(u.protocol) && (/\.pdf$/i.test(u.pathname) || /\/pdf\//i.test(u.pathname));
+  } catch (e) {
+    return false;
+  }
+};
+
+/**
+ * Ask for the download permission. Must be called synchronously inside the
+ * click: Firefox refuses permissions.request after an await. Resolves at once,
+ * with no prompt, if it was already granted.
+ */
+const requestPdfAccess = (tab) => (tab && looksLikePdf(tab.url)
+  ? browser.permissions.request(PDF_ALL_SITES).catch(() => false)
+  : null);
+
+function pdfFilename(url) {
+  try {
+    const last = new URL(url).pathname.split('/').filter(Boolean).pop() || 'document';
+    const name = decodeURIComponent(last);
+    return /\.pdf$/i.test(name) ? name : `${name}.pdf`;
+  } catch (e) {
+    return 'document.pdf';
+  }
+}
+
+/**
+ * Save the tab's PDF. Returns null when this tab isn't a PDF we can get at, so
+ * the caller reports its ordinary error; throws with a message fit to show when
+ * it is a PDF and the save failed.
+ */
+async function savePdfTab(tabId, pdfAccess, setBadge) {
+  const tab = await browser.tabs.get(tabId).catch(() => null);
+  const url = tab && tab.url;
+  if (!url || !/^https?:/i.test(url)) return null;
+  const likely = looksLikePdf(url);
+  const allowed = (pdfAccess ? await pdfAccess : false)
+    || await browser.permissions.contains(PDF_ALL_SITES);
+  if (!allowed) {
+    if (!likely) return null;
+    throw new Error('Earmark needs access to download this PDF. Click the toolbar icon on this tab and allow it.');
+  }
+
+  let bytes;
+  try {
+    const res = await fetch(url, { credentials: 'include', signal: AbortSignal.timeout(SAVE_TIMEOUT_MS) });
+    if (!res.ok) {
+      if (!likely) return null;
+      throw new Error(`the site replied ${res.status} to the download`);
+    }
+    bytes = await res.arrayBuffer();
+  } catch (e) {
+    if (!likely) return null;
+    throw new Error(`could not download the PDF (${(e && e.message) || e})`);
+  }
+  const head = String.fromCharCode(...new Uint8Array(bytes.slice(0, 5)));
+  if (head !== '%PDF-') {
+    if (!likely) return null;
+    throw new Error('the download was not a PDF (it may need a login)');
+  }
+  if (bytes.byteLength > PDF_MAX_BYTES) throw new Error('this PDF is over the 50 MB import limit');
+
+  setBadge('…', null, BADGE_STUCK_MS, '!'); // the download used up part of the hold
+  const { serverUrl, token } = await getSettings();
+  let res;
+  try {
+    res = await fetch(`${serverUrl}/api/import/pdf?filename=${encodeURIComponent(pdfFilename(url))}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream', Authorization: `Bearer ${token}` },
+      body: bytes,
+      signal: AbortSignal.timeout(SAVE_TIMEOUT_MS),
+    });
+  } catch (e) {
+    throw new Error(`could not reach the server (${(e && e.message) || e})`);
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `server replied ${res.status}`);
+  return { title: data.title || pdfFilename(url), readUrl: data.id ? `${serverUrl}/read/${data.id}` : null };
+}
+
 /** Extract the article from the tab's live DOM and POST it to the server. */
-async function savePage(tabId) {
+async function savePage(tabId, { pdfAccess = null } = {}) {
   const { serverUrl, token } = await getSettings();
   if (!serverUrl || !token) {
     show(NOTIF_SETUP, 'Earmark: not configured', 'Set your server URL and token in the extension options first.');
@@ -240,8 +332,22 @@ async function savePage(tabId) {
     });
     article = results && results[0];
   } catch (e) {
+    // Most often Firefox's PDF viewer, which can't be injected into.
+    try {
+      const saved = await savePdfTab(tabId, pdfAccess, setBadge);
+      if (saved) {
+        setBadge('✓', null, BADGE_HOLD_MS);
+        notifySaved(saved.title, saved.readUrl);
+        return { ok: true, title: saved.title };
+      }
+    } catch (pdfErr) {
+      setBadge('!', BADGE_ERR, BADGE_HOLD_MS);
+      notifyError('Earmark: PDF not saved', pdfErr.message || pdfErr);
+      return { ok: false, error: String(pdfErr.message || pdfErr) };
+    }
     setBadge('!', BADGE_ERR, BADGE_HOLD_MS);
-    notifyError('Earmark: cannot read this page', e.message || e);
+    notifyError('Earmark: cannot read this page',
+      `${e.message || e} — if this is a PDF, download it and use Import on the Earmark site.`);
     return { ok: false, error: `This page cannot be captured (${e.message || e})` };
   }
   if (!article || !article.html) {
@@ -293,6 +399,12 @@ async function saveHighlight(tabId, { withNote = false } = {}) {
     sel = results && results[0];
   } catch (e) {
     setBadge('!', BADGE_ERR, BADGE_HOLD_MS);
+    const tab = await browser.tabs.get(tabId).catch(() => null);
+    if (tab && looksLikePdf(tab.url)) {
+      const message = "Firefox's PDF viewer doesn't let extensions read a selection. Save the PDF to Earmark and highlight it there.";
+      notifyError('Earmark: highlights not available on PDFs', message);
+      return { ok: false, error: message };
+    }
     notifyError('Earmark: cannot read this page', e.message || e);
     return { ok: false, error: `This page cannot be read (${e.message || e})` };
   }
@@ -380,7 +492,7 @@ browser.contextMenus.onClicked.addListener((info, tab) => {
   if (info.menuItemId === 'earmark-save-link' && info.linkUrl) saveLink(info.linkUrl);
   else if (info.menuItemId === 'earmark-save-highlight' && tab) saveHighlight(tab.id);
   else if (info.menuItemId === 'earmark-save-highlight-note' && tab) saveHighlight(tab.id, { withNote: true });
-  else if (info.menuItemId === 'earmark-save-page' && tab) savePage(tab.id);
+  else if (info.menuItemId === 'earmark-save-page' && tab) savePage(tab.id, { pdfAccess: requestPdfAccess(tab) });
 });
 
 // Keyboard shortcut (Alt+D). Avoid Alt+{F,E,V,S,B,T,H}: those are Firefox's
@@ -396,7 +508,7 @@ browser.commands.onCommand.addListener(async (command) => {
 
 // Toolbar icon: save the current page immediately (no popup / extra click).
 browser.browserAction.onClicked.addListener((tab) => {
-  if (tab) savePage(tab.id);
+  if (tab) savePage(tab.id, { pdfAccess: requestPdfAccess(tab) });
 });
 
 // Put the real save shortcut in the toolbar tooltip. Read it from the commands
