@@ -930,7 +930,30 @@ class TtsService : Service() {
             handleArchiveAndNext() // keeps autoAdvance on; stops if the inbox is empty
         } else {
             currentIndex = 0
-            handleStop()
+            // A chapter of a book runs on into the next chapter (without
+            // archiving anything — that stays the play-through mode's job).
+            val finished = articleId
+            if (finished != null && app.repository.bookOf(finished)?.chapterAfter(finished) != null) {
+                logDbg("chapter complete → next chapter")
+                playChime()
+                app.repository.saveTtsPosition(finished, 0) // as a stop would
+                scope.launch {
+                    val next = app.repository.nextChapter(finished)
+                    if (next != null) {
+                        handlePlay(
+                            Intent(this@TtsService, TtsService::class.java)
+                                .setAction(ACTION_PLAY)
+                                .putExtra(EXTRA_ARTICLE_ID, next.id)
+                                // -1: pick up where you left off, like pressing play on it
+                                .putExtra(EXTRA_START_PARAGRAPH, -1)
+                        )
+                    } else {
+                        handleStop() // its body couldn't be had (offline)
+                    }
+                }
+            } else {
+                handleStop()
+            }
         }
     }
 

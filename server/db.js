@@ -328,6 +328,26 @@ CREATE TABLE IF NOT EXISTS article_topics (
 );
 CREATE INDEX IF NOT EXISTS article_topics_user ON article_topics(userId, n);
 
+-- Books: articles you have grouped as the chapters of one book, in reading
+-- order. Membership lives in its own table rather than an articles column, so
+-- grouping never rewrites an article row (or its updatedAt, which drives phone
+-- sync) and lists can test it from a small index. An article is in at most one
+-- book: articleId is the key.
+CREATE TABLE IF NOT EXISTS books (
+  id TEXT PRIMARY KEY,
+  userId TEXT NOT NULL,
+  title TEXT NOT NULL,
+  createdAt INTEGER NOT NULL,
+  updatedAt INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS books_user ON books(userId);
+CREATE TABLE IF NOT EXISTS book_chapters (
+  articleId TEXT PRIMARY KEY,
+  bookId TEXT NOT NULL,
+  position INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS book_chapters_book ON book_chapters(bookId, position);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS articles_fts USING fts5(
   title, byline, siteName, excerpt, textContent,
   content='articles', content_rowid='rowid'
@@ -443,6 +463,7 @@ function buildArticleWhere(userId, {
   q = '', domain = '', domains = null, highlighted = false, includeArchived = false, since = 0,
   favoriteOnly = false, archivedOnly = false, minWords = 0, maxWords = 0, minHighlights = 0,
   sources = null, problemsOnly = false, excludeProblems = false, podcastsOnly = false,
+  collapseBooks = false,
 } = {}) {
   const where = ['a.userId = @userId'];
   const args = { userId };
@@ -495,6 +516,24 @@ function buildArticleWhere(userId, {
   if (m) {
     where.push(m.clause);
     Object.assign(args, m.args);
+  }
+  // One row per book: of a book's chapters that belong in this list, only the
+  // first in reading order stays, and the list shows it as the book. Which
+  // chapters "belong" mirrors the list's own filters — archived state, the
+  // favorites filter, problems left out — so in the Inbox the row stands for
+  // your next unread chapter and in the Archive for the first filed one.
+  // Articles outside any book never reach the subquery (book_chapters is keyed
+  // by articleId), so the cost is a couple of index probes per chapter.
+  if (collapseBooks) {
+    const same = [];
+    if (archivedOnly) same.push('a2.archived = 1');
+    else if (!includeArchived) same.push('a2.archived = 0');
+    if (favoriteOnly) same.push('a2.favorite = 1');
+    if (excludeProblems) same.push('NOT EXISTS (SELECT 1 FROM article_problems p2 WHERE p2.articleId = a2.id)');
+    where.push(`NOT EXISTS (SELECT 1 FROM book_chapters c WHERE c.articleId = a.id
+      AND c.articleId != (SELECT c2.articleId FROM book_chapters c2 JOIN articles a2 ON a2.id = c2.articleId
+        WHERE c2.bookId = c.bookId${same.map((s) => ` AND ${s}`).join('')}
+        ORDER BY c2.position LIMIT 1))`);
   }
   return { where, args };
 }
@@ -1168,8 +1207,110 @@ function open(dataDir) {
       prep('adh', 'DELETE FROM highlights WHERE articleId = ?').run(id);
       prep('adp', 'DELETE FROM article_problems WHERE articleId = ?').run(id);
       prep('ada', 'DELETE FROM article_audio WHERE articleId = ?').run(id);
+      prep('adbc', 'DELETE FROM book_chapters WHERE articleId = ?').run(id);
       return prep('ad', 'DELETE FROM articles WHERE id = ?').run(id);
     },
+
+    // ---------------- books (chapters grouped in reading order)
+    /** Every book with its chapter ids in order and how many are archived.
+     *  Small: the phone fetches all of it on each sync. */
+    listBooks: (userId) => {
+      const books = prep('bkl', 'SELECT id, title, createdAt, updatedAt FROM books WHERE userId = ? ORDER BY title COLLATE NOCASE')
+        .all(userId).map((b) => ({ ...b, chapters: [], archivedCount: 0 }));
+      const byId = new Map(books.map((b) => [b.id, b]));
+      const rows = prep('bklc', `SELECT c.bookId, c.articleId, a.archived FROM book_chapters c
+        JOIN books b ON b.id = c.bookId JOIN articles a ON a.id = c.articleId
+        WHERE b.userId = ? ORDER BY c.bookId, c.position`).all(userId);
+      for (const r of rows) {
+        const b = byId.get(r.bookId);
+        if (!b) continue;
+        b.chapters.push(r.articleId);
+        if (r.archived) b.archivedCount++;
+      }
+      return books;
+    },
+    /** One book and its chapters (list fields only), or null. */
+    getBook: (id, userId) => {
+      const b = prep('bkg', 'SELECT id, title, createdAt, updatedAt FROM books WHERE id = ? AND userId = ?').get(id, userId);
+      if (!b) return null;
+      const chapters = sqlite.prepare(`SELECT a.id, a.title, a.url, a.siteName, a.savedAt, a.archived, a.favorite,
+          a.readParagraph, a.wordCount
+        FROM book_chapters c JOIN ${listTable()} a ON a.id = c.articleId
+        WHERE c.bookId = ? ORDER BY c.position`).all(id)
+        .map((r) => ({ ...r, archived: !!r.archived, favorite: !!r.favorite }));
+      return { ...b, chapters };
+    },
+    createBook: (userId, id, title, now) => {
+      prep('bkc', 'INSERT INTO books (id, userId, title, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?)')
+        .run(id, userId, title, now, now);
+      return { id, title, createdAt: now, updatedAt: now };
+    },
+    renameBook: (id, title, now) =>
+      prep('bkr', 'UPDATE books SET title = ?, updatedAt = ? WHERE id = ?').run(title, now, id),
+    /** The book goes; its chapters stay in the library as ordinary articles. */
+    deleteBook: (id) => sqlite.transaction(() => {
+      prep('bkdc', 'DELETE FROM book_chapters WHERE bookId = ?').run(id);
+      prep('bkd', 'DELETE FROM books WHERE id = ?').run(id);
+    })(),
+    /** Replace the book's chapters with [articleIds], in that order. An id
+     *  already in another book moves here. Caller checks ownership. */
+    setBookChapters: (id, articleIds, now) => sqlite.transaction(() => {
+      prep('bkdc', 'DELETE FROM book_chapters WHERE bookId = ?').run(id);
+      articleIds.forEach((aid, i) => {
+        prep('bkins', 'INSERT OR REPLACE INTO book_chapters (articleId, bookId, position) VALUES (?, ?, ?)').run(aid, id, i);
+      });
+      prep('bkt', 'UPDATE books SET updatedAt = ? WHERE id = ?').run(now, id);
+    })(),
+    /** Add one article as the book's last chapter (moving it from any other book). */
+    addBookChapter: (id, articleId, now) => sqlite.transaction(() => {
+      const old = prep('bkof', 'SELECT bookId FROM book_chapters WHERE articleId = ?').get(articleId);
+      const next = prep('bkmax', 'SELECT COALESCE(MAX(position), -1) + 1 AS n FROM book_chapters WHERE bookId = ?').get(id).n;
+      prep('bkins', 'INSERT OR REPLACE INTO book_chapters (articleId, bookId, position) VALUES (?, ?, ?)').run(articleId, id, next);
+      prep('bkt', 'UPDATE books SET updatedAt = ? WHERE id = ?').run(now, id);
+      if (old && old.bookId !== id) prep('bkt', 'UPDATE books SET updatedAt = ? WHERE id = ?').run(now, old.bookId);
+    })(),
+    /** Take an article out of whatever book it is in. */
+    removeBookChapter: (articleId, now) => {
+      const old = prep('bkof', 'SELECT bookId FROM book_chapters WHERE articleId = ?').get(articleId);
+      if (!old) return;
+      prep('bkrm', 'DELETE FROM book_chapters WHERE articleId = ?').run(articleId);
+      prep('bkt', 'UPDATE books SET updatedAt = ? WHERE id = ?').run(now, old.bookId);
+    },
+    /** The book an article is in, with its neighbours: { id, title, index,
+     *  count, prev, next } (prev/next are { id, title } or null), or null. */
+    bookOfArticle: (articleId) => {
+      const row = prep('bkoa', `SELECT b.id, b.title FROM book_chapters c JOIN books b ON b.id = c.bookId
+        WHERE c.articleId = ?`).get(articleId);
+      if (!row) return null;
+      const ids = prep('bkoc', `SELECT c.articleId AS id, a.title FROM book_chapters c JOIN articles a ON a.id = c.articleId
+        WHERE c.bookId = ? ORDER BY c.position`).all(row.id);
+      const index = ids.findIndex((r) => r.id === articleId);
+      return {
+        id: row.id, title: row.title, index, count: ids.length,
+        prev: index > 0 ? ids[index - 1] : null,
+        next: index < ids.length - 1 ? ids[index + 1] : null,
+      };
+    },
+    /** For list rows: article id -> { id, title, count, archivedCount } of
+     *  the book it is in, for just the given ids. */
+    booksForArticles: (articleIds) => {
+      const out = new Map();
+      if (!articleIds.length) return out;
+      const rows = sqlite.prepare(`SELECT c.articleId, b.id, b.title,
+          (SELECT COUNT(*) FROM book_chapters x WHERE x.bookId = b.id) AS count,
+          (SELECT COUNT(*) FROM book_chapters x JOIN articles y ON y.id = x.articleId
+            WHERE x.bookId = b.id AND y.archived = 1) AS archivedCount
+        FROM book_chapters c JOIN books b ON b.id = c.bookId
+        WHERE c.articleId IN (${articleIds.map(() => '?').join(',')})`).all(...articleIds);
+      for (const r of rows) out.set(r.articleId, { id: r.id, title: r.title, count: r.count, archivedCount: r.archivedCount });
+      return out;
+    },
+    /** Archive (or unarchive) every chapter of a book. Returns how many changed. */
+    archiveBook: (id, archived, now) =>
+      prep('bkar', `UPDATE articles SET archived = @a,
+          archivedAt = CASE WHEN @a = 1 THEN @now ELSE NULL END, updatedAt = @now
+        WHERE archived != @a AND id IN (SELECT articleId FROM book_chapters WHERE bookId = @id)`)
+        .run({ id, a: archived ? 1 : 0, now }).changes,
 
     /** Why this article is flagged as badly saved, or undefined. */
     articleProblem: (id) =>

@@ -1834,7 +1834,7 @@ const server = http.createServer(async (req, res) => {
     if (parts[1] === 'articles' && parts.length === 3) {
       const a = store.getArticle(parts[2], user.id);
       if (!a) return json(res, 404, { error: 'article not found' });
-      if (req.method === 'GET') return json(res, 200, pubArticle(a));
+      if (req.method === 'GET') return json(res, 200, { ...pubArticle(a), book: store.bookOfArticle(a.id) });
       if (req.method === 'PATCH') {
         const b = parseBody(await readBody(req), req.headers['content-type']);
         store.patchArticle(a.id, {
@@ -2347,6 +2347,84 @@ const server = http.createServer(async (req, res) => {
         if (!changes) return json(res, 404, { error: 'rule not found' });
         return json(res, 200, { ok: true });
       }
+    }
+
+    // ---- books: articles grouped as chapters, in reading order.
+    //   GET    /api/books                       every book, chapter ids in order
+    //   POST   /api/books {title, articleIds?}  new book
+    //   GET    /api/books/:id                   the book with its chapters' list fields
+    //   PATCH  /api/books/:id {title?, chapters?: [ids in order]}
+    //   DELETE /api/books/:id                   ungroups; the articles stay
+    //   POST   /api/books/:id/chapters {articleId}   append (moves it out of any other book)
+    //   DELETE /api/books/:id/chapters/:articleId
+    //   POST   /api/books/:id/archive {archived}     archive/unarchive every chapter
+    if (parts[1] === 'books') {
+      const now = Date.now();
+      const owned = (aid) => {
+        const s = typeof aid === 'string' ? store.articleState(aid) : null;
+        return !!s && s.userId === user.id;
+      };
+      const cleanIds = (v) => {
+        if (!Array.isArray(v)) return null;
+        const ids = [...new Set(v.filter((x) => typeof x === 'string'))];
+        return ids.every(owned) ? ids : null;
+      };
+      if (parts.length === 2) {
+        if (req.method === 'GET') return json(res, 200, { books: store.listBooks(user.id) });
+        if (req.method === 'POST') {
+          const b = parseBody(await readBody(req), req.headers['content-type']);
+          const title = (sanitizeString(b.title, 300) || '').trim();
+          if (!title) return json(res, 400, { error: 'title is required' });
+          const ids = b.articleIds === undefined ? [] : cleanIds(b.articleIds);
+          if (!ids) return json(res, 400, { error: 'articleIds must be ids of your articles' });
+          const book = store.createBook(user.id, newId(), title, now);
+          if (ids.length) store.setBookChapters(book.id, ids, now);
+          return json(res, 201, store.getBook(book.id, user.id));
+        }
+      }
+      const book = parts.length >= 3 ? store.getBook(parts[2], user.id) : null;
+      if (parts.length >= 3 && !book) return json(res, 404, { error: 'book not found' });
+      if (parts.length === 3) {
+        if (req.method === 'GET') return json(res, 200, book);
+        if (req.method === 'PATCH') {
+          const b = parseBody(await readBody(req), req.headers['content-type']);
+          if (b.title !== undefined) {
+            const title = (sanitizeString(b.title, 300) || '').trim();
+            if (!title) return json(res, 400, { error: 'title cannot be empty' });
+            store.renameBook(book.id, title, now);
+          }
+          if (b.chapters !== undefined) {
+            const ids = cleanIds(b.chapters);
+            if (!ids) return json(res, 400, { error: 'chapters must be ids of your articles' });
+            store.setBookChapters(book.id, ids, now);
+          }
+          return json(res, 200, store.getBook(book.id, user.id));
+        }
+        if (req.method === 'DELETE') {
+          store.deleteBook(book.id);
+          return json(res, 200, { ok: true });
+        }
+      }
+      if (parts[3] === 'chapters') {
+        if (req.method === 'POST' && parts.length === 4) {
+          const b = parseBody(await readBody(req), req.headers['content-type']);
+          if (!owned(b.articleId)) return json(res, 400, { error: 'articleId must be one of your articles' });
+          store.addBookChapter(book.id, b.articleId, now);
+          return json(res, 200, store.getBook(book.id, user.id));
+        }
+        if (req.method === 'DELETE' && parts.length === 5) {
+          if (!book.chapters.some((c) => c.id === parts[4])) return json(res, 404, { error: 'not a chapter of this book' });
+          store.removeBookChapter(parts[4], now);
+          return json(res, 200, store.getBook(book.id, user.id));
+        }
+      }
+      if (req.method === 'POST' && parts.length === 4 && parts[3] === 'archive') {
+        const b = parseBody(await readBody(req), req.headers['content-type']);
+        if (typeof b.archived !== 'boolean') return json(res, 400, { error: 'archived must be true or false' });
+        const changed = store.archiveBook(book.id, b.archived, now);
+        return json(res, 200, { changed });
+      }
+      return json(res, 404, { error: 'not found' });
     }
 
     if (parts[1] === 'views') {

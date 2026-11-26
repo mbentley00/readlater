@@ -41,6 +41,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.automirrored.filled.PlaylistPlay
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Archive
@@ -198,7 +199,12 @@ private fun sendTtsCommand(
 
 @OptIn(ExperimentalMaterial3Api::class, FlowPreview::class)
 @Composable
-fun ReaderScreen(articleId: String, onBack: () -> Unit, onOpenArticle: (String) -> Unit = {}) {
+fun ReaderScreen(
+    articleId: String,
+    onBack: () -> Unit,
+    onOpenArticle: (String) -> Unit = {},
+    onOpenBook: (String) -> Unit = {}
+) {
     val context = LocalContext.current
     val app = context.applicationContext as ReadLaterApp
     val repo = app.repository
@@ -217,6 +223,11 @@ fun ReaderScreen(articleId: String, onBack: () -> Unit, onOpenArticle: (String) 
 
     val ttsState by TtsService.stateFlow.collectAsState()
     val isTtsThisArticle = ttsState.articleId == articleId
+
+    // The book this article is a chapter of, if any (see Repository.books).
+    val books by repo.books.collectAsState()
+    val book = books.firstOrNull { articleId in it.chapters }
+    var bookDialog by remember { mutableStateOf(false) }
 
     // While playing through a queue, surface what's next in the view the listener
     // was on (Repository.playQueue), so the footer can say "Next up: …".
@@ -703,6 +714,15 @@ fun ReaderScreen(articleId: String, onBack: () -> Unit, onOpenArticle: (String) 
                                     }
                                 )
                                 ShareMenuItems(a, repo, scope, snackbarHostState) { menuOpen = false }
+                                if (!com.readlater.app.BuildConfig.PODCAST_APP) {
+                                    DropdownMenuItem(
+                                        text = { Text(if (book != null) "Book: ${book.title}" else "Add to book…") },
+                                        leadingIcon = {
+                                            Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null)
+                                        },
+                                        onClick = { menuOpen = false; bookDialog = true }
+                                    )
+                                }
                                 DropdownMenuItem(
                                     text = { Text("Report bad parse") },
                                     leadingIcon = {
@@ -951,6 +971,16 @@ fun ReaderScreen(articleId: String, onBack: () -> Unit, onOpenArticle: (String) 
                 ) {
                     item(key = "__header__") {
                         article?.let { ArticleHeader(it) }
+                        book?.let { b ->
+                            Text(
+                                text = "Chapter ${b.chapters.indexOf(articleId) + 1} of ${b.chapters.size} · ${b.title}",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier
+                                    .clickable { onOpenBook(b.id) }
+                                    .padding(bottom = 12.dp)
+                            )
+                        }
                     }
                     itemsIndexed(blocks) { index, block ->
                         BlockItem(
@@ -975,6 +1005,26 @@ fun ReaderScreen(articleId: String, onBack: () -> Unit, onOpenArticle: (String) 
                                 }
                             }
                         )
+                    }
+                    // End of a chapter: on to the next one (or back a chapter).
+                    book?.let { b ->
+                        item(key = "__chapters__") {
+                            val prevId = b.chapterBefore(articleId)
+                            val nextId = b.chapterAfter(articleId)
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(top = 24.dp, bottom = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                TextButton(enabled = prevId != null, onClick = { prevId?.let(onOpenArticle) }) {
+                                    Text("← Previous chapter")
+                                }
+                                if (nextId != null) {
+                                    Button(onClick = { onOpenArticle(nextId) }) { Text("Next chapter →") }
+                                } else {
+                                    TextButton(onClick = { onOpenBook(b.id) }) { Text("End of ${b.title}") }
+                                }
+                            }
+                        }
                     }
                 }
                 // Confirm bar for a word-level selection, pinned under the list.
@@ -1103,6 +1153,13 @@ fun ReaderScreen(articleId: String, onBack: () -> Unit, onOpenArticle: (String) 
             confirmButton = {},
             dismissButton = { TextButton(onClick = { sleepDialog = false }) { Text("Cancel") } }
         )
+    }
+
+    if (bookDialog) {
+        AddToBookDialog(repo, articleId) { message ->
+            bookDialog = false
+            message?.let { scope.launch { snackbarHostState.showSnackbar(it) } }
+        }
     }
 
     // "Report bad parse": pick what's wrong; we re-extract server-side and the

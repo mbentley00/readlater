@@ -138,6 +138,12 @@ class Settings(context: Context) {
         get() = prefs.getString(KEY_CACHED_PODCASTS, "").orEmpty()
         set(value) { prefs.edit().putString(KEY_CACHED_PODCASTS, value).apply() }
 
+    /** Last GET /api/books reply, re-encoded (see BookJson): lists group a
+     *  book's chapters from this, offline too. */
+    var cachedBooksJson: String
+        get() = prefs.getString(KEY_CACHED_BOOKS, "").orEmpty()
+        set(value) { prefs.edit().putString(KEY_CACHED_BOOKS, value).apply() }
+
     /** updatedAt watermark of the last successful sync (for delta pulls). */
     var lastSyncAt: Long
         get() = prefs.getLong(KEY_LAST_SYNC, 0L)
@@ -196,6 +202,7 @@ class Settings(context: Context) {
         const val KEY_PODCASTS_TAB = "podcasts_tab"
         const val KEY_CACHED_VIEWS = "cached_views_json"
         const val KEY_CACHED_PODCASTS = "cached_podcasts_json"
+        const val KEY_CACHED_BOOKS = "cached_books_json"
         const val KEY_AUTO_DOWNLOAD = "auto_download_ids"
         const val KEY_AUTO_DOWNLOAD_SEEN = "auto_download_seen"
         const val KEY_LIST_SORT = "list_sort"

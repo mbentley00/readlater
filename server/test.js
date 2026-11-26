@@ -690,7 +690,10 @@ async function main() {
     // the button's data-act is a verb; the PATCH body must use the API's field
     assert.ok(!/JSON\.stringify\(\{ \[act\]: (on|val) \}\)/.test(html),
       'archive buttons send `archived`, not the raw data-act verb');
-    assert.ok(html.includes('location.href = BACK_TO'), 'archiving returns to the list you came from');
+    // (Outside a book AFTER_ARCHIVE is the back target; in one, the next chapter.)
+    assert.ok(html.includes('location.href = AFTER_ARCHIVE'), 'archiving leaves the article');
+    assert.ok(/const BACK_TO = ("[^"]*");\s[\s\S]*const AFTER_ARCHIVE = \1;/.test(html),
+      'archiving returns to the list you came from');
 
     // reading-type controls, applied before first paint
     assert.ok(html.includes('id="type-btn"'), 'reader has the Aa button');
@@ -1240,6 +1243,83 @@ async function main() {
     await api('DELETE', `/api/articles/${oldSaveId}`);
     await api('DELETE', `/api/articles/${newSaveId}`);
     console.log('  Archive ordering + view chips ✔');
+
+    // ---- Books: chapters grouped in reading order, one row in the lists ----
+    {
+      const page = async (p) => (await fetch(BASE + p, { headers: { Cookie: aliceCookie2 } })).text();
+      const ch = [];
+      for (const n of [1, 2, 3]) {
+        r = await api('POST', '/api/articles', {
+          url: `https://serial.example/ch${n}`, title: `Serial chapter ${n}`, html: `<p>Chapter ${n} begins here.</p>${Array.from({ length: 30 }, (_, i) => `<p>Paragraph ${i + 1} of chapter ${n} carries the story on, as a serial does, with its own words in every line.</p>`).join('')}`,
+        });
+        ch.push(r.body.id);
+      }
+      r = await api('POST', '/api/books', { title: 'The Serial', articleIds: [ch[0], ch[1]] });
+      assert.strictEqual(r.status, 201, 'book created');
+      const bookId = r.body.id;
+      assert.deepStrictEqual(r.body.chapters.map((c) => c.id), [ch[0], ch[1]], 'chapters in the given order');
+      r = await api('POST', `/api/books/${bookId}/chapters`, { articleId: ch[2] });
+      assert.deepStrictEqual(r.body.chapters.map((c) => c.id), ch, 'added chapter goes last');
+      r = await api('POST', `/api/books/${bookId}/chapters`, { articleId: 'nope' });
+      assert.strictEqual(r.status, 400, 'unknown article rejected');
+      r = await api('GET', '/api/books/doesnotexist');
+      assert.strictEqual(r.status, 404, 'unknown book 404s');
+      r = await api('GET', '/api/books');
+      assert.deepStrictEqual(r.body.books.find((b) => b.id === bookId).chapters, ch, 'listed with its chapter ids');
+
+      // The article says which book it is in, and who its neighbours are.
+      r = await api('GET', `/api/articles/${ch[1]}`);
+      assert.strictEqual(r.body.book.id, bookId);
+      assert.strictEqual(r.body.book.index, 1);
+      assert.strictEqual(r.body.book.prev.id, ch[0]);
+      assert.strictEqual(r.body.book.next.id, ch[2]);
+
+      // Inbox: one row for the book, standing for its first unread chapter.
+      let inbox = await page('/?sort=newest');
+      assert.strictEqual((inbox.match(/data-book-id="/g) || []).length, 1, 'one book row in the inbox');
+      assert.ok(inbox.includes('The Serial'), 'book row shows the book title');
+      assert.ok(/up next: <a[^>]*>Serial chapter 1</.test(inbox), 'book row points at chapter 1');
+      assert.ok(!inbox.includes('>Serial chapter 2<'), 'other chapters are folded into the book');
+      const countBefore = (await api('GET', '/api/articles')).body.articles.length;
+      await api('PATCH', `/api/articles/${ch[0]}`, { archived: true });
+      inbox = await page('/?sort=newest');
+      assert.ok(/up next: <a[^>]*>Serial chapter 2</.test(inbox), 'after archiving ch1 the row moves on to ch2');
+      let archive = await page('/?view=archive&sort=newest');
+      assert.ok(/from: <a[^>]*>Serial chapter 1</.test(archive), 'archived chapter shows as the book in the archive');
+      // A search still lists chapters individually, marked with their book.
+      const found = await page('/?q=Serial+chapter&hl=any');
+      assert.ok(found.includes('>Serial chapter 2<') && found.includes('>Serial chapter 3<'), 'search lists chapters');
+      assert.ok(found.includes('in The Serial'), 'search rows name their book');
+      // The API list (what the phone syncs) is never collapsed.
+      assert.strictEqual((await api('GET', '/api/articles')).body.articles.length, countBefore - 1);
+
+      // Reorder, the reader's chapter line, archive-all, remove, delete.
+      r = await api('PATCH', `/api/books/${bookId}`, { title: 'The Serial (revised)', chapters: [ch[2], ch[0], ch[1]] });
+      assert.strictEqual(r.body.title, 'The Serial (revised)');
+      assert.deepStrictEqual(r.body.chapters.map((c) => c.id), [ch[2], ch[0], ch[1]], 'reordered');
+      const reader = await page(`/read/${ch[0]}`);
+      assert.ok(reader.includes('chapter 2 of 3'), 'reader shows its place in the book');
+      assert.ok(reader.includes('Next chapter: Serial chapter 2'), 'reader links the next chapter');
+      const bookHtml = await page(`/books/${bookId}`);
+      assert.ok(bookHtml.indexOf('>Serial chapter 3<') < bookHtml.indexOf('>Serial chapter 1<'), 'book page in reading order');
+      assert.ok((await page('/books')).includes('The Serial (revised)'), 'books index lists it');
+      r = await api('POST', `/api/books/${bookId}/archive`, { archived: true });
+      assert.strictEqual(r.body.changed, 2, 'archive-all archives the unarchived chapters');
+      inbox = await page('/?sort=newest');
+      assert.ok(!inbox.includes('The Serial'), 'a fully archived book leaves the inbox');
+      r = await api('DELETE', `/api/books/${bookId}/chapters/${ch[2]}`);
+      assert.deepStrictEqual(r.body.chapters.map((c) => c.id), [ch[0], ch[1]], 'chapter removed');
+      await api('DELETE', `/api/articles/${ch[1]}`);
+      r = await api('GET', `/api/books/${bookId}`);
+      assert.deepStrictEqual(r.body.chapters.map((c) => c.id), [ch[0]], 'deleting an article drops it from its book');
+      r = await api('DELETE', `/api/books/${bookId}`);
+      assert.strictEqual(r.body.ok, true);
+      r = await api('GET', `/api/articles/${ch[0]}`);
+      assert.strictEqual(r.body.book, null, 'deleting the book keeps its articles');
+      await api('DELETE', `/api/articles/${ch[0]}`);
+      await api('DELETE', `/api/articles/${ch[2]}`);
+    }
+    console.log('  Books ✔');
 
     // ---- badly-saved articles: flagged, kept out of the inbox, repairable
     const badUrl = 'https://paywalled.example.com/2026/09/17/world/a-story.html';

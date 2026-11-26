@@ -5,6 +5,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -35,6 +37,86 @@ class Repository(
 
     fun articles(archived: Boolean): Flow<List<ArticleEntity>> =
         articleDao.articlesByArchived(archived)
+
+    // ---------------------------------------------------------------- books
+
+    private val _books = MutableStateFlow(BookJson.decode(settings.cachedBooksJson))
+
+    /** Every book (chapters grouped in reading order), as of the last sync or edit. */
+    val books: StateFlow<List<Book>> = _books
+
+    private fun storeBooks(list: List<Book>) {
+        _books.value = list
+        settings.cachedBooksJson = BookJson.encode(list)
+    }
+
+    /** Put [book] in the list in place of its old copy (and out of any other
+     *  book's chapters — an article is in one book at most). */
+    private fun storeBook(book: Book) {
+        val others = _books.value.filter { it.id != book.id }
+            .map { b -> b.copy(chapters = b.chapters.filter { it !in book.chapters }) }
+        storeBooks((others + book).sortedBy { it.title.lowercase() })
+    }
+
+    fun bookOf(articleId: String): Book? = _books.value.firstOrNull { articleId in it.chapters }
+
+    fun book(id: String): Book? = _books.value.firstOrNull { it.id == id }
+
+    /** A book's chapters as articles (no bodies), in any order. */
+    fun chapterArticles(ids: List<String>): Flow<List<ArticleEntity>> = articleDao.byIdsFlow(ids)
+
+    suspend fun refreshBooks(): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching { storeBooks(api.listBooks()) }
+    }
+
+    suspend fun createBook(title: String, articleId: String): Result<Book> = withContext(Dispatchers.IO) {
+        runCatching { api.createBook(title, listOf(articleId)).also { storeBook(it) } }
+    }
+
+    suspend fun addToBook(bookId: String, articleId: String): Result<Book> = withContext(Dispatchers.IO) {
+        runCatching { api.addBookChapter(bookId, articleId).also { storeBook(it) } }
+    }
+
+    suspend fun removeFromBook(bookId: String, articleId: String): Result<Book> = withContext(Dispatchers.IO) {
+        runCatching { api.removeBookChapter(bookId, articleId).also { storeBook(it) } }
+    }
+
+    /** Move a chapter one place earlier ([delta] -1) or later (+1). */
+    suspend fun moveChapter(bookId: String, articleId: String, delta: Int): Result<Book> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cur = book(bookId) ?: error("That book is gone")
+            val order = cur.chapters.toMutableList()
+            val i = order.indexOf(articleId)
+            val j = i + delta
+            require(i >= 0 && j in order.indices) { "Can't move that chapter there" }
+            order[i] = order[j]; order[j] = articleId
+            api.patchBook(bookId, chapters = order).also { storeBook(it) }
+        }
+    }
+
+    suspend fun renameBook(bookId: String, title: String): Result<Book> = withContext(Dispatchers.IO) {
+        runCatching { api.patchBook(bookId, title = title).also { storeBook(it) } }
+    }
+
+    suspend fun deleteBook(bookId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            api.deleteBook(bookId)
+            storeBooks(_books.value.filter { it.id != bookId })
+        }
+    }
+
+    /** Archive (or unarchive) every chapter, offline-first like a single archive. */
+    fun archiveBook(book: Book, archived: Boolean) {
+        bgScope.launch {
+            val now = System.currentTimeMillis()
+            for (id in book.chapters) {
+                val a = articleDao.getById(id) ?: continue
+                if (a.archived == archived) continue
+                articleDao.setArchived(id, archived, if (archived) now else null)
+                pushMetadata(id)
+            }
+        }
+    }
 
     fun allArticles(): Flow<List<ArticleEntity>> = articleDao.allArticlesFlow()
 
@@ -259,9 +341,28 @@ class Repository(
     /** The id after [currentId] in the captured view order, or null if it's last
      *  or the view isn't captured. Cheap enough for the reader's "next up" line. */
     fun nextIdInView(currentId: String): String? {
+        bookOf(currentId)?.chapterAfter(currentId)?.let { return it }
         val q = playQueue
-        val i = q.indexOf(currentId)
+        val i = queueIndexOf(q, currentId)
         return if (i in 0 until q.lastIndex) q[i + 1] else null
+    }
+
+    /** Where [id] sits in [q]. A chapter that isn't itself in the queue stands in
+     *  the place of its book (lists show a book as one of its chapters). */
+    private fun queueIndexOf(q: List<String>, id: String): Int {
+        val i = q.indexOf(id)
+        if (i >= 0) return i
+        val book = bookOf(id) ?: return -1
+        return q.indexOfFirst { it in book.chapters }
+    }
+
+    /** The next chapter of [articleId]'s book, with its body, or null when
+     *  it is the last chapter (or in no book, or the body can't be had). */
+    suspend fun nextChapter(articleId: String): ArticleEntity? = withContext(Dispatchers.IO) {
+        val nextId = bookOf(articleId)?.chapterAfter(articleId) ?: return@withContext null
+        val a = articleDao.getById(nextId) ?: return@withContext null
+        if (!a.html.isNullOrBlank()) return@withContext a
+        if (fetchArticleBody(nextId).isSuccess) articleDao.getById(nextId)?.takeIf { !it.html.isNullOrBlank() } else null
     }
 
     /**
@@ -272,8 +373,10 @@ class Repository(
      */
     suspend fun nextAfterInView(current: ArticleEntity): ArticleEntity? =
         withContext(Dispatchers.IO) {
+            // Within a book, the next chapter comes first, whatever the view.
+            nextChapter(current.id)?.let { return@withContext it }
             val q = playQueue
-            val i = q.indexOf(current.id)
+            val i = queueIndexOf(q, current.id)
             if (i < 0) return@withContext nextInboxArticle(current)
             var failedFetches = 0
             for (j in i + 1 until q.size) {
@@ -502,6 +605,10 @@ class Repository(
 
             settings.lastSyncAt = syncStartedAt
             if (full) settings.archiveDatesPulled = true
+
+            // Books are a small list, fetched whole. Best effort: a server
+            // without them (or a hiccup) must not fail the sync.
+            if (!com.readlater.app.BuildConfig.PODCAST_APP) runCatching { storeBooks(api.listBooks()) }
 
             // 6. Let go of stored episodes that were archived elsewhere.
             podcasts.sweep { articleDao.stateByUrl(it) }

@@ -116,6 +116,14 @@ interface ArticleDao {
     @Query("SELECT * FROM articles WHERE id IN (:ids)")
     suspend fun getByIds(ids: List<String>): List<ArticleEntity>
 
+    /** A book's chapters (any order — the caller sorts), without their bodies. */
+    @Query(
+        "SELECT id, url, title, byline, siteName, excerpt, NULL AS html, savedAt, updatedAt, " +
+            "archived, favorite, readParagraph, dirty, wordCount, paragraphCount, ttsParagraph, " +
+            "imageUrl, publishedAt, problem, problemDetail, audioUrl FROM articles WHERE id IN (:ids)"
+    )
+    fun byIdsFlow(ids: List<String>): Flow<List<ArticleEntity>>
+
     @Query("SELECT * FROM articles WHERE dirty = 1")
     suspend fun getDirty(): List<ArticleEntity>
 

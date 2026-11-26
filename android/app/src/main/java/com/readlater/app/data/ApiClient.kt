@@ -330,6 +330,47 @@ class ApiClient(private val settings: Settings) {
         return parseArticle(JSONObject(body))
     }
 
+    // ---------------------------------------------------------------- books
+
+    /** GET /api/books — every book with its chapter ids in reading order. */
+    suspend fun listBooks(): List<Book> =
+        BookJson.parseList(execute(builder("/api/books").get().build()))
+
+    /** POST /api/books — a new book holding [articleIds] in that order. */
+    suspend fun createBook(title: String, articleIds: List<String>): Book {
+        val json = JSONObject().put("title", title).put("articleIds", org.json.JSONArray(articleIds))
+        return BookJson.parse(JSONObject(execute(
+            builder("/api/books").post(json.toString().toRequestBody(jsonMediaType)).build()
+        )))
+    }
+
+    /** POST /api/books/{id}/chapters — append (moves it out of any other book). */
+    suspend fun addBookChapter(bookId: String, articleId: String): Book {
+        val json = JSONObject().put("articleId", articleId)
+        return BookJson.parse(JSONObject(execute(
+            builder("/api/books/$bookId/chapters").post(json.toString().toRequestBody(jsonMediaType)).build()
+        )))
+    }
+
+    /** DELETE /api/books/{id}/chapters/{articleId} — the article stays in the library. */
+    suspend fun removeBookChapter(bookId: String, articleId: String): Book =
+        BookJson.parse(JSONObject(execute(builder("/api/books/$bookId/chapters/$articleId").delete().build())))
+
+    /** PATCH /api/books/{id} — rename and/or replace the chapter order. */
+    suspend fun patchBook(bookId: String, title: String? = null, chapters: List<String>? = null): Book {
+        val json = JSONObject()
+        title?.let { json.put("title", it) }
+        chapters?.let { json.put("chapters", org.json.JSONArray(it)) }
+        return BookJson.parse(JSONObject(execute(
+            builder("/api/books/$bookId").method("PATCH", json.toString().toRequestBody(jsonMediaType)).build()
+        )))
+    }
+
+    /** DELETE /api/books/{id} — ungroups; the chapters stay as ordinary articles. */
+    suspend fun deleteBook(bookId: String) {
+        execute(builder("/api/books/$bookId").delete().build())
+    }
+
     /** DELETE /api/articles/{id} */
     suspend fun deleteArticle(id: String) {
         execute(builder("/api/articles/$id").delete().build())

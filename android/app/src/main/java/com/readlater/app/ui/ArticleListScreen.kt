@@ -94,6 +94,7 @@ import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import com.readlater.app.ReadLaterApp
 import com.readlater.app.data.ArticleEntity
+import com.readlater.app.data.Book
 import com.readlater.app.data.RemoteView
 import com.readlater.app.tts.TtsService
 import androidx.compose.foundation.text.KeyboardOptions
@@ -150,7 +151,8 @@ private fun matchesView(a: ArticleEntity, v: RemoteView, highlightCount: Int): B
 fun ArticleListScreen(
     onOpenArticle: (String) -> Unit,
     onOpenHighlights: () -> Unit,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    onOpenBook: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val app = context.applicationContext as ReadLaterApp
@@ -195,6 +197,7 @@ fun ArticleListScreen(
         }
     }.collectAsState(initial = emptyList())
     val hlCounts by repo.highlightCounts().collectAsState(initial = emptyList())
+    val books by repo.books.collectAsState()
     var syncing by remember { mutableStateOf(false) }
 
     var sortMode by remember {
@@ -231,12 +234,16 @@ fun ArticleListScreen(
     var problemCount by remember { mutableStateOf<Int?>(null) }
     var podcastCount by remember { mutableStateOf<Int?>(null) }
     var viewCounts by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
-    LaunchedEffect(views, syncing) {
+    LaunchedEffect(views, syncing, books) {
         if (syncing) return@LaunchedEffect // recount once it settles, not mid-write
         runCatching { repo.articlesForCounting() }.onSuccess { (all, hl) ->
-            inboxCount = all.count { !it.archived && !it.problem && !(podcastsTab && it.isPodcast()) }
+            // A book counts once in the Inbox and Archive, as it is listed there.
+            val bookOf = books.flatMap { b -> b.chapters.map { it to b.id } }.toMap()
+            fun rowsIn(list: List<ArticleEntity>) =
+                list.count { it.id !in bookOf } + list.mapNotNull { bookOf[it.id] }.toSet().size
+            inboxCount = rowsIn(all.filter { !it.archived && !it.problem && !(podcastsTab && it.isPodcast()) })
             podcastCount = all.count { !it.archived && !it.problem && it.isPodcast() }
-            archiveCount = all.count { it.archived }
+            archiveCount = rowsIn(all.filter { it.archived })
             problemCount = all.count { it.problem && !it.archived }
             viewCounts = views.associate { v ->
                 v.id to all.count { matchesView(it, v, hl[it.id] ?: 0) }
@@ -286,6 +293,13 @@ fun ArticleListScreen(
             SortMode.SHORTEST -> filtered.sortedBy { it.wordCount }
             SortMode.RANDOM -> filtered.sortedBy { randomOrderKey(shuffleSeed, it.id) }
         }
+    }
+
+    // On the plain Inbox and Archive tabs a book's chapters are one row (its
+    // first chapter on this tab stands for it); searches and views list each.
+    val collapseBooks = !searchActive && selectedView == null && !showProblems && !onPodcasts
+    val rows = remember(articles, books, collapseBooks) {
+        groupBooks(articles, if (collapseBooks) books else emptyList())
     }
 
     fun sync(showErrors: Boolean, full: Boolean = false) {
@@ -404,7 +418,7 @@ fun ArticleListScreen(
     // than the global inbox (see Repository.playQueue / nextAfterInView).
     fun openArticle(id: String) {
         val onScreen = when {
-            !podcastPane -> articles
+            !podcastPane -> rows.map { it.lead }
             showFilter != null -> showItems.mapNotNull { (it as? ShowItem.Processed)?.article }
             podcastList == PodcastList.DOWNLOADED -> downloadedShown
             else -> processedTabShown
@@ -1191,8 +1205,18 @@ fun ArticleListScreen(
                 }
             } else {
                 LazyColumn(state = listState, contentPadding = PaddingValues(bottom = 24.dp)) {
-                    itemsIndexed(articles, key = { _, a -> a.id }) { i, article ->
+                    itemsIndexed(rows, key = { _, r -> r.key }) { i, row ->
                         if (i > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                        if (row is ListRow.BookRow) {
+                            BookCard(
+                                row = row,
+                                onOpen = { onOpenBook(row.book.id) },
+                                onOpenLead = { openArticle(row.lead.id) },
+                                onArchiveAll = { repo.archiveBook(row.book, !row.lead.archived) }
+                            )
+                            return@itemsIndexed
+                        }
+                        val article = row.lead
                         ArticleCard(
                             article = article,
                             onOpen = { openArticle(article.id) },
@@ -1222,6 +1246,110 @@ private fun PodcastEmptyNote(title: String, body: String) {
                 body,
                 style = MaterialTheme.typography.bodyMedium,
                 textAlign = TextAlign.Center,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+/** A list row: an article, or a book standing in for its chapters. */
+private sealed interface ListRow {
+    val key: String
+    /** The article this row opens (a book's first chapter on this tab). */
+    val lead: ArticleEntity
+
+    data class ArticleRow(override val lead: ArticleEntity) : ListRow {
+        override val key get() = lead.id
+    }
+
+    data class BookRow(val book: Book, override val lead: ArticleEntity, val onTab: Int) : ListRow {
+        override val key get() = "book:" + book.id
+    }
+}
+
+/** Fold each book's chapters in [articles] into one row, placed where its
+ *  first-listed chapter falls and led by its earliest chapter in reading order. */
+private fun groupBooks(articles: List<ArticleEntity>, books: List<Book>): List<ListRow> {
+    if (books.isEmpty()) return articles.map { ListRow.ArticleRow(it) }
+    val bookOf = HashMap<String, Book>()
+    books.forEach { b -> b.chapters.forEach { bookOf[it] = b } }
+    val members = articles.filter { it.id in bookOf }.groupBy { bookOf.getValue(it.id).id }
+    val seen = HashSet<String>()
+    val out = ArrayList<ListRow>(articles.size)
+    for (a in articles) {
+        val b = bookOf[a.id]
+        if (b == null) { out += ListRow.ArticleRow(a); continue }
+        if (!seen.add(b.id)) continue
+        val mine = members[b.id].orEmpty()
+        val lead = mine.minByOrNull { b.chapters.indexOf(it.id) } ?: a
+        out += ListRow.BookRow(b, lead, mine.size)
+    }
+    return out
+}
+
+@Composable
+private fun BookCard(row: ListRow.BookRow, onOpen: () -> Unit, onOpenLead: () -> Unit, onArchiveAll: () -> Unit) {
+    var menuOpen by remember { mutableStateOf(false) }
+    val total = row.book.chapters.size
+    val lead = row.lead
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onOpen)
+            .padding(horizontal = 16.dp, vertical = 14.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = "BOOK · $total CHAPTER${if (total == 1) "" else "S"}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+                letterSpacing = 0.6.sp,
+                modifier = Modifier.weight(1f)
+            )
+            Box {
+                IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(28.dp)) {
+                    Icon(
+                        Icons.Filled.MoreVert, contentDescription = "More actions",
+                        modifier = Modifier.size(20.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    DropdownMenuItem(
+                        text = { Text(if (lead.archived) "Unarchive book" else "Archive book") },
+                        leadingIcon = {
+                            Icon(
+                                if (lead.archived) Icons.Filled.Undo else Icons.Filled.Archive,
+                                null,
+                                tint = archiveTint(lead.archived)
+                            )
+                        },
+                        onClick = { menuOpen = false; onArchiveAll() }
+                    )
+                }
+            }
+        }
+        Spacer(modifier = Modifier.height(3.dp))
+        Text(
+            text = row.book.title,
+            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        val n = row.book.chapters.indexOf(lead.id) + 1
+        Text(
+            text = (if (lead.archived) "Chapter $n" else "Up next: chapter $n") + " · " + lead.title.ifBlank { lead.url },
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.primary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.clickable(onClick = onOpenLead)
+        )
+        if (row.onTab < total) {
+            Text(
+                text = "${row.onTab} of $total on this tab",
+                style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }

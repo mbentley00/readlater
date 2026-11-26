@@ -81,7 +81,15 @@ class MainActivity : ComponentActivity() {
                         ArticleListScreen(
                             onOpenArticle = { id -> navController.navigate("reader/$id") },
                             onOpenHighlights = { navController.navigate("highlights") },
-                            onOpenSettings = { navController.navigate("settings") }
+                            onOpenSettings = { navController.navigate("settings") },
+                            onOpenBook = { id -> navController.navigate("book/$id") }
+                        )
+                    }
+                    composable("book/{bookId}") { entry ->
+                        com.readlater.app.ui.BookScreen(
+                            bookId = entry.arguments?.getString("bookId").orEmpty(),
+                            onBack = { navController.popBackStack() },
+                            onOpenArticle = { id -> navController.navigate("reader/$id") }
                         )
                     }
                     composable("reader/{articleId}") { entry ->
@@ -104,7 +112,8 @@ class MainActivity : ComponentActivity() {
                                 navController.navigate("reader/$nextId") {
                                     popUpTo("reader/$articleId") { inclusive = true }
                                 }
-                            }
+                            },
+                            onOpenBook = { id -> navController.navigate("book/$id") }
                         )
                     }
                     composable("highlights") {

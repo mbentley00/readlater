@@ -211,6 +211,12 @@ ul.articles .thumb { flex:none; width:84px; height:84px; object-fit:cover; borde
 @media (max-width:560px) { ul.articles .thumb { width:56px; height:56px; } }
 ul.articles .title { font-size:1.08rem; text-decoration:none; color:var(--fg); font-weight:600; }
 ul.articles .title:hover { color:var(--accent); }
+ul.articles li.book-row .title::before { content:'\\1F4DA  '; }
+ul.articles .ch-n { flex:none; width:1.8rem; text-align:right; color:var(--muted); font-variant-numeric:tabular-nums; padding-top:.1rem; }
+ul.articles li.ch-done .title { color:var(--muted); font-weight:500; }
+.book-line { margin-top:.35rem; }
+.book-actions { margin:.6rem 0 1rem; display:flex; gap:.4rem; flex-wrap:wrap; }
+#book-new { width:100%; box-sizing:border-box; padding:.5rem; border:1px solid var(--line); border-radius:6px; background:var(--card); color:var(--fg); font:inherit; }
 /* Highlight count, beside the title. It used to sit in the meta run, one item
    among seven separated by dots, where the thing you most want to spot when
    scanning results was the easiest to miss. Carrying --mark — the colour the
@@ -246,8 +252,8 @@ ul.skip-rules.feeds > li { display:block; }
 ul.feed-pending { list-style:none; padding:0 0 0 1rem; margin:.3rem 0 0; }
 ul.feed-pending li { display:flex; gap:.5rem; align-items:center; padding:.2rem 0; flex-wrap:wrap; }
 /* "Never import this text" editor, opened from the reader */
-#skip-dialog, #reparse-dialog, #share-dialog, #type-dialog { position:fixed; inset:0; z-index:80; background:rgba(0,0,0,.45); display:flex; align-items:center; justify-content:center; padding:1rem; }
-#skip-dialog[hidden], #reparse-dialog[hidden], #share-dialog[hidden], #type-dialog[hidden] { display:none; }
+#skip-dialog, #reparse-dialog, #share-dialog, #type-dialog, #book-dialog { position:fixed; inset:0; z-index:80; background:rgba(0,0,0,.45); display:flex; align-items:center; justify-content:center; padding:1rem; }
+#skip-dialog[hidden], #reparse-dialog[hidden], #share-dialog[hidden], #type-dialog[hidden], #book-dialog[hidden] { display:none; }
 /* Reading-type controls. Rows stay finger-sized: this is mostly used on a tablet. */
 .type-row { display:flex; align-items:center; gap:.6rem; font-family:system-ui,sans-serif; font-size:.85rem; color:var(--muted); flex-wrap:wrap; }
 .type-row input[type=range] { flex:1; min-width:9rem; accent-color:var(--accent); height:1.9rem; }
@@ -501,6 +507,7 @@ function page({ title, body, user, active = '', nonce = '', script = '', article
       <a href="/highlights" class="${active === 'highlights' ? 'active' : ''}">Highlights</a>
       <a href="/highlights?sort=random" class="${active === 'highlights-random' ? 'active' : ''}">Random Highlights</a>
       <a href="/topics" class="${active === 'topics' ? 'active' : ''}" title="Find highlighted articles by what they are about, e.g. “eastern European history before 1900”">Topics</a>
+      <a href="/books" class="${active === 'books' ? 'active' : ''}" title="Articles grouped as the chapters of a book">Books</a>
       <button type="button" id="import-doc" class="nav-import" title="Add a PDF or EPUB as an article; an audio file (a downloaded podcast episode) is transcribed into one">Import</button>
       <input type="file" id="doc-file" multiple hidden
         accept=".pdf,.epub,.mp3,.m4a,.aac,.ogg,.opus,.wav,.flac,application/pdf,application/epub+zip,audio/*">
@@ -814,11 +821,11 @@ function listPage(ctx, user, view, url, prefs = {}) {
       : src === 'phone' && !q && !domain && !hl && !len && state === 'any'
       ? 'Nothing saved from the phone is waiting — everything shared from it has since been re-saved from Firefox (or deleted).'
       : 'No articles match this search.';
-  } else if (view === 'favorites') { baseFilters = { favoriteOnly: true, includeArchived: true }; empty = 'No favorites yet — star an article to keep it here.'; }
-  else if (view === 'archive') { baseFilters = { archivedOnly: true }; empty = 'Nothing archived yet.'; }
+  } else if (view === 'favorites') { baseFilters = { favoriteOnly: true, includeArchived: true, collapseBooks: true }; empty = 'No favorites yet — star an article to keep it here.'; }
+  else if (view === 'archive') { baseFilters = { archivedOnly: true, collapseBooks: true }; empty = 'Nothing archived yet.'; }
   // The Inbox leaves out the flagged ones: a save that didn't work is a job,
   // not something to read. They are one click away under Problems.
-  else { baseFilters = { excludeProblems: true }; empty = 'Inbox empty — save something with the Firefox extension, or check <a href="/settings">Settings</a> to connect it.'; }
+  else { baseFilters = { excludeProblems: true, collapseBooks: true }; empty = 'Inbox empty — save something with the Firefox extension, or check <a href="/settings">Settings</a> to connect it.'; }
 
   const total = ctx.countArticles(user, baseFilters);
   const list = ctx.searchArticles(user, { ...baseFilters, ...paging });
@@ -833,7 +840,7 @@ function listPage(ctx, user, view, url, prefs = {}) {
     try { return ctx.store.countArticles(user.id, filters); }
     catch { return null; } // never let a count break the page
   };
-  const inboxCount = countFor({ excludeProblems: true }); // same filter as the Inbox itself, or the chip disagrees with the list
+  const inboxCount = countFor({ excludeProblems: true, collapseBooks: true }); // same filter as the Inbox itself, or the chip disagrees with the list
   const problemCount = ctx.store.countProblems(user.id);
   const chipCount = (n) => (n === null ? '' : ` <span class="chip-n">${n}</span>`);
 
@@ -927,7 +934,26 @@ ${!searching && !savedView ? `<div class="meta">${total.toLocaleString('en-US')}
   // Every article link carries this list back with it — view, filters, sort,
   // shuffle seed and page — so the reader's Back returns to exactly this screen.
   const backTo = buildQs({});
+  // Books: in the plain Inbox/Archive/Favorites a book's chapters are one row
+  // (the server kept just its first chapter in this list); in searches and
+  // saved views each chapter is its own row, marked with its book.
+  const collapsed = !!baseFilters.collapseBooks;
+  const bookOf = ctx.store.booksForArticles(list.map((a) => a.id));
   const items = list.map((a) => {
+    const bk = bookOf.get(a.id);
+    if (bk && collapsed) {
+      const bookHref = `/books/${bk.id}?from=${encodeURIComponent(backTo)}`;
+      const bookMeta = [
+        `Book · ${bk.count} chapter${bk.count === 1 ? '' : 's'}`,
+        bk.archivedCount ? `${bk.archivedCount} archived` : null,
+      ].filter(Boolean).map(escapeHtml).join(' · ');
+      return `<li class="book-row" data-book-id="${bk.id}">
+      <div class="main"><a class="title" href="${escapeHtml(bookHref)}">${escapeHtml(bk.title)}</a>
+      <div class="meta">${bookMeta} · ${a.archived ? 'from' : 'up next'}: <a href="${escapeHtml(readHref(a.id, backTo))}">${escapeHtml(a.title)}</a></div></div>
+      <div class="actions">
+        <button class="act" data-book-act="archive" data-val="${a.archived ? 'false' : 'true'}">${a.archived ? 'Unarchive book' : 'Archive book'}</button>
+      </div></li>`;
+    }
     const hlCount = hlCounts.get(a.id) || 0;
     const meta = [
       a.siteName || a.domain || null, // imported articles often lack a site name
@@ -963,7 +989,7 @@ ${!searching && !savedView ? `<div class="meta">${total.toLocaleString('en-US')}
       : '';
     return `<li data-id="${a.id}">
       <div class="main"><a class="title" href="${escapeHtml(readHref(a.id, backTo))}">${escapeHtml(a.title)}</a>${hlBadge}
-      <div class="meta">${meta}${openOriginal}</div>${problemNote}${snipHtml}</div>
+      <div class="meta">${meta}${openOriginal}${bk ? ` · <a href="/books/${bk.id}">in ${escapeHtml(bk.title)}</a>` : ''}</div>${problemNote}${snipHtml}</div>
       ${thumb}
       <div class="actions">
         <button class="act fav" data-act="favorite" data-val="${a.favorite ? 'false' : 'true'}" title="Favorite">${a.favorite ? '★' : '☆'}</button>
@@ -996,6 +1022,18 @@ document.addEventListener('error', (e) => {
 }, true);
 
 document.addEventListener('click', async (e) => {
+  const bb = e.target.closest('button[data-book-act]');
+  if (bb) {
+    const li = bb.closest('li[data-book-id]');
+    bb.disabled = true;
+    const r = await fetch('/api/books/' + li.dataset.bookId + '/archive', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ archived: bb.dataset.val === 'true' }),
+    });
+    if (!r.ok) { bb.disabled = false; alert('That did not save (the server said ' + r.status + ').'); return; }
+    location.reload();
+    return;
+  }
   const dv = e.target.closest('button.del-view');
   if (dv) {
     if (!confirm('Delete this view?')) return;
@@ -1117,6 +1155,15 @@ function publicReaderPage(article) {
 function readerPage(ctx, user, article, url) {
   const hls = ctx.store.highlightsForArticle(article.id);
   const backTo = safeBackTo(url && url.searchParams.get('from'));
+  // The book this article is a chapter of, if any, and every book to offer
+  // in the Book dialog (the most recently changed first: usually the one you
+  // are filling in).
+  const book = ctx.store.bookOfArticle(article.id);
+  const allBooks = ctx.store.listBooks(user.id).sort((x, y) => y.updatedAt - x.updatedAt);
+  const pickBook = book ? book.id : (allBooks[0] && allBooks[0].id) || '';
+  const nextHref = book && book.next ? readHref(book.next.id, backTo) : '';
+  const prevHref = book && book.prev ? readHref(book.prev.id, backTo) : '';
+  const bookLine = book ? `<div class="meta book-line">\u{1F4DA} <a href="/books/${escapeHtml(book.id)}">${escapeHtml(book.title)}</a> · chapter ${book.index + 1} of ${book.count}${prevHref ? ` · <a href="${escapeHtml(prevHref)}">\u2190 previous</a>` : ''}${nextHref ? ` · <a href="${escapeHtml(nextHref)}">next \u2192</a>` : ''}</div>` : '';
   // These two live in the sticky header rather than in the article, so they stay
   // reachable at any scroll depth.
   const headerExtra = `
@@ -1158,7 +1205,7 @@ function readerPage(ctx, user, article, url) {
 <article class="reader">
   <header>
     <h1>${escapeHtml(article.title)}</h1>
-    <div class="meta">${meta}${originalLink}</div>
+    <div class="meta">${meta}${originalLink}</div>${bookLine}
     <div class="actions reader-actions">
       <button class="act fav" data-act="favorite" data-val="${article.favorite ? 'false' : 'true'}" title="Favorite">${article.favorite ? '★' : '☆'}</button>
       <button class="act arch" data-act="archive" data-val="${article.archived ? 'false' : 'true'}">${archiveLabel}</button>
@@ -1166,6 +1213,7 @@ function readerPage(ctx, user, article, url) {
       <button class="act" id="type-btn" title="Text size, spacing, width and typeface">Aa</button>
       <button class="act" id="fs-btn" title="Full screen (f)">&#x26F6;</button>
       <button class="act" id="reparse-btn" title="Re-extract this article if it was parsed wrong">Fix parsing</button>
+      <button class="act${book ? ' on' : ''}" id="book-btn" title="Group this article with others as the chapters of a book">${book ? 'In a book' : 'Book…'}</button>
     </div>
     <div class="meta">Select text — or double-tap a paragraph — to highlight it. Scroll up mid-article for Back / Archive.</div>
   </header>
@@ -1174,7 +1222,8 @@ function readerPage(ctx, user, article, url) {
        happens at the BOTTOM. Scrolling back up to the header to archive was the
        one thing the reader made you do twice. -->
   <div class="end-actions">
-    <button class="act big arch" data-act="archive" data-val="${article.archived ? 'false' : 'true'}">${archiveLabel}${article.archived ? '' : ' and go back'}</button>
+    <button class="act big arch" data-act="archive" data-val="${article.archived ? 'false' : 'true'}">${archiveLabel}${article.archived ? '' : (nextHref ? ', next chapter' : ' and go back')}</button>
+    ${nextHref ? `<a class="act big" href="${escapeHtml(nextHref)}">Next chapter: ${escapeHtml(book.next.title)} \u2192</a>` : ''}
     <a class="act big" href="${escapeHtml(backTo)}">Back to the list</a>
   </div>
 </article>
@@ -1195,6 +1244,24 @@ function readerPage(ctx, user, article, url) {
   <button class="act sel-only" id="skip-save-float" title="Drop this text from articles saved in future">Never import</button>
 </div>
 <div id="hl-menu" hidden><button id="hl-menu-del">Delete highlight</button><button id="hl-menu-skip">Never import</button></div>
+<div id="book-dialog" hidden>
+  <div class="skip-box">
+    <strong>Book</strong>
+    <div class="meta">Group this article with others as the chapters of one book. It is added as the last chapter; reorder chapters on the book's page.</div>
+    <label class="type-row">Book
+      <select id="book-pick">${allBooks.map((b) => `<option value="${escapeHtml(b.id)}"${b.id === pickBook ? ' selected' : ''}>${escapeHtml(b.title)}</option>`).join('')}
+        <option value=""${pickBook ? '' : ' selected'}>New book…</option>
+      </select>
+    </label>
+    <input id="book-new" maxlength="300" placeholder="Title of the new book">
+    <div id="book-msg" class="meta"></div>
+    <div class="skip-actions">
+      ${book ? '<button class="act" id="book-remove" type="button">Remove from book</button>' : ''}
+      <button class="act" id="book-cancel" type="button">Cancel</button>
+      <button class="act" id="book-save" type="button">Save</button>
+    </div>
+  </div>
+</div>
 <div id="type-dialog" hidden>
   <div class="skip-box">
     <strong>Reading type</strong>
@@ -1272,6 +1339,43 @@ const ORIGINAL_URL = ${jsonForScript(article.url || '')};
 const HAS_ORIGINAL = ${jsonForScript(hasOriginal)};
 const BACK_TO = ${jsonForScript(backTo)};
 const READ_AT = ${Number(article.readParagraph) || 0};
+const CURRENT_BOOK = ${jsonForScript(book ? book.id : '')};
+// In a book, archiving a chapter moves on to the next one instead of the list.
+const AFTER_ARCHIVE = ${jsonForScript(nextHref || backTo)};
+
+// Book dialog: add this article to a book (an existing one or a new one), or
+// take it out of the one it is in.
+(() => {
+  const dlg = document.getElementById('book-dialog');
+  const pick = document.getElementById('book-pick');
+  const fresh = document.getElementById('book-new');
+  const msg = document.getElementById('book-msg');
+  const syncNew = () => { fresh.hidden = pick.value !== ''; if (!fresh.hidden) fresh.focus(); };
+  document.getElementById('book-btn').addEventListener('click', () => { msg.textContent = ''; dlg.hidden = false; syncNew(); });
+  pick.addEventListener('change', syncNew);
+  document.getElementById('book-cancel').addEventListener('click', () => { dlg.hidden = true; });
+  const done = async (res) => {
+    if (res.ok) { location.reload(); return; }
+    const d = await res.json().catch(() => ({}));
+    msg.textContent = 'Not saved: ' + (d.error || res.status);
+  };
+  document.getElementById('book-save').addEventListener('click', async () => {
+    const id = pick.value;
+    if (id && id === CURRENT_BOOK) { dlg.hidden = true; return; }
+    const json = { 'Content-Type': 'application/json' };
+    if (!id) {
+      const title = fresh.value.trim();
+      if (!title) { msg.textContent = 'Give the new book a title.'; fresh.focus(); return; }
+      return done(await fetch('/api/books', { method: 'POST', headers: json, body: JSON.stringify({ title, articleIds: [ARTICLE] }) }));
+    }
+    done(await fetch('/api/books/' + id + '/chapters', { method: 'POST', headers: json, body: JSON.stringify({ articleId: ARTICLE }) }));
+  });
+  const rm = document.getElementById('book-remove');
+  if (rm) rm.addEventListener('click', async () => {
+    done(await fetch('/api/books/' + CURRENT_BOOK + '/chapters/' + ARTICLE, { method: 'DELETE' }));
+  });
+  fresh.addEventListener('keydown', (e) => { if (e.key === 'Enter') document.getElementById('book-save').click(); });
+})();
 
 // Keyboard shortcuts: o = open the original, e = archive and go back.
 document.addEventListener('keydown', (e) => {
@@ -1287,7 +1391,7 @@ document.addEventListener('keydown', (e) => {
     fetch('/api/articles/' + ARTICLE, {
       method: 'PATCH', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ archived: true }),
-    }).then(() => { location.href = BACK_TO; });
+    }).then(() => { location.href = AFTER_ARCHIVE; });
   }
 });
 
@@ -1622,7 +1726,7 @@ document.addEventListener('click', async (e) => {
   // Archiving means "done with this", so hand back the list you came from
   // rather than re-rendering an article you just filed away. Unarchiving stays
   // put — you only just rescued it, and you probably want to read it.
-  if (act === 'archive' && val) { location.href = BACK_TO; return; }
+  if (act === 'archive' && val) { location.href = AFTER_ARCHIVE; return; }
   location.reload();
 });
 
@@ -2139,6 +2243,104 @@ if (f) f.addEventListener('submit', () => {
   if (s) s.textContent = 'Reading your library’s topic cards — this takes a few seconds.';
 });`;
 
+/** Every book, with how far through it you are. */
+function booksPage(ctx, user) {
+  const books = ctx.store.listBooks(user.id).sort((x, y) => y.updatedAt - x.updatedAt);
+  const items = books.map((b) => {
+    const n = b.chapters.length;
+    const meta = [`${n} chapter${n === 1 ? '' : 's'}`, b.archivedCount ? `${b.archivedCount} archived` : null]
+      .filter(Boolean).join(' · ');
+    return `<li><div class="main"><a class="title" href="/books/${escapeHtml(b.id)}">${escapeHtml(b.title)}</a>
+      <div class="meta">${escapeHtml(meta)}</div></div></li>`;
+  }).join('\n');
+  const body = `<h1>Books</h1>
+<div class="meta">Articles grouped as the chapters of a book. To start one, open an article and use its <strong>Book…</strong> button. In the Inbox and Archive a book shows as a single row.</div>
+${books.length ? `<ul class="articles">${items}</ul>` : '<div class="empty">No books yet.</div>'}`;
+  return { body };
+}
+
+/** One book: its chapters in order, to read, reorder or take out. */
+function bookPage(ctx, user, book, url) {
+  const from = url.searchParams.get('from');
+  const backTo = from ? safeBackTo(from) : '/books';
+  const here = `/books/${book.id}`;
+  const ch = book.chapters;
+  const archivedN = ch.filter((c) => c.archived).length;
+  const allArchived = ch.length > 0 && archivedN === ch.length;
+  const nextUp = ch.find((c) => !c.archived);
+  const items = ch.map((c, i) => {
+    const meta = [
+      c.wordCount > 0 ? `~${Math.max(1, Math.round(c.wordCount / 225))} min` : null,
+      c.archived ? 'archived' : null,
+      !c.archived && c.readParagraph > 0 ? 'in progress' : null,
+    ].filter(Boolean).join(' · ');
+    return `<li data-id="${escapeHtml(c.id)}"${c.archived ? ' class="ch-done"' : ''}><span class="ch-n">${i + 1}</span>
+      <div class="main"><a class="title" href="${escapeHtml(readHref(c.id, here))}">${escapeHtml(c.title || c.url)}</a>
+      <div class="meta">${escapeHtml(meta)}</div></div>
+      <div class="actions">
+        <button class="act" data-move="-1" title="Move up"${i === 0 ? ' disabled' : ''}>\u2191</button>
+        <button class="act" data-move="1" title="Move down"${i === ch.length - 1 ? ' disabled' : ''}>\u2193</button>
+        <button class="act" data-remove="1" title="Take this article out of the book (it stays in your library)">Remove</button>
+      </div></li>`;
+  }).join('\n');
+  const body = `<a class="back" href="${escapeHtml(backTo)}">&larr; Back</a>
+<h1>${escapeHtml(book.title)}</h1>
+<div class="meta">${ch.length} chapter${ch.length === 1 ? '' : 's'}${archivedN ? ` · ${archivedN} archived` : ''}${nextUp ? ` · <a href="${escapeHtml(readHref(nextUp.id, here))}">${archivedN || nextUp.readParagraph ? 'continue' : 'start'} with ${escapeHtml(nextUp.title || nextUp.url)}</a>` : ''}</div>
+<div class="book-actions">
+  <button class="act" id="book-rename">Rename</button>
+  ${ch.length ? `<button class="act" id="book-archive" data-val="${allArchived ? 'false' : 'true'}">${allArchived ? 'Unarchive all chapters' : 'Archive all chapters'}</button>` : ''}
+  <button class="act" id="book-delete" title="The chapters stay in your library as ordinary articles">Delete book</button>
+</div>
+${ch.length ? `<ul class="articles">${items}</ul>` : '<div class="empty">No chapters left in this book.</div>'}
+<div class="meta">To add a chapter, open the article and use its <strong>Book…</strong> button.</div>`;
+  const script = `
+const BOOK = ${jsonForScript(book.id)};
+const ORDER = ${jsonForScript(ch.map((c) => c.id))};
+const JSONH = { 'Content-Type': 'application/json' };
+async function bookCall(path, opts) {
+  const r = await fetch('/api/books/' + BOOK + path, opts);
+  if (!r.ok) {
+    const d = await r.json().catch(() => ({}));
+    alert('That did not save: ' + (d.error || r.status));
+    return false;
+  }
+  return true;
+}
+document.addEventListener('click', async (e) => {
+  const mv = e.target.closest('button[data-move]');
+  const rm = e.target.closest('button[data-remove]');
+  if (mv || rm) {
+    const id = (mv || rm).closest('li[data-id]').dataset.id;
+    (mv || rm).disabled = true;
+    if (rm) {
+      if (await bookCall('/chapters/' + id, { method: 'DELETE' })) location.reload();
+      return;
+    }
+    const i = ORDER.indexOf(id), j = i + Number(mv.dataset.move);
+    if (j < 0 || j >= ORDER.length) return;
+    const order = ORDER.slice();
+    order[i] = order[j]; order[j] = id;
+    if (await bookCall('', { method: 'PATCH', headers: JSONH, body: JSON.stringify({ chapters: order }) })) location.reload();
+  }
+});
+document.getElementById('book-rename').addEventListener('click', async () => {
+  const t = prompt('Rename this book', document.querySelector('main h1').textContent);
+  if (t === null || !t.trim()) return;
+  if (await bookCall('', { method: 'PATCH', headers: JSONH, body: JSON.stringify({ title: t.trim() }) })) location.reload();
+});
+const arch = document.getElementById('book-archive');
+if (arch) arch.addEventListener('click', async () => {
+  arch.disabled = true;
+  if (await bookCall('/archive', { method: 'POST', headers: JSONH, body: JSON.stringify({ archived: arch.dataset.val === 'true' }) })) location.reload();
+  else arch.disabled = false;
+});
+document.getElementById('book-delete').addEventListener('click', async () => {
+  if (!confirm('Delete this book? Its chapters stay in your library as ordinary articles.')) return;
+  if (await bookCall('', { method: 'DELETE' })) location.href = '/books';
+});`;
+  return { body, script };
+}
+
 /** Highlighted articles found by topic (topics.js): the model reads every
  *  article's topic card and picks the ones that fit the request. */
 async function topicsPage(ctx, user, url) {
@@ -2651,6 +2853,11 @@ async function handle(ctx, req, res, url) {
     const random = url.searchParams.get('sort') === 'random';
     title = random ? 'Random highlights' : 'Highlights';
     active = random ? 'highlights-random' : 'highlights';
+  } else if (route === 'GET /books') {
+    made = booksPage(ctx, user); title = 'Books'; active = 'books';
+  } else if (route.startsWith('GET /books/') && parts.length === 2) {
+    const book = ctx.store.getBook(parts[1], user.id);
+    if (book) { made = bookPage(ctx, user, book, url); title = book.title; active = 'books'; }
   } else if (route === 'GET /topics') {
     made = await topicsPage(ctx, user, url); title = 'Topics'; active = 'topics';
   } else if (route === 'GET /settings') {
