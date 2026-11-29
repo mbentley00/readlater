@@ -32,13 +32,13 @@ function mediaTypeOf(buf) {
   return null;
 }
 
-const PAGE_PROMPT = `This is a photo of a page (or two facing pages) from a printed book.
-Transcribe the body text exactly, word for word, in reading order.
-- One entry in "paragraphs" per paragraph of the book. Join lines within a paragraph, and rejoin words hyphenated across a line break.
-- Leave out running heads, page numbers, and text from neighbouring pages that is only partly in frame.
-- Footnotes and captions go in as their own paragraphs, after the body text.
-- "page": the printed page number(s) shown, e.g. "123" or "123–124"; empty string if none is visible.
-- "marked": the exact text of any passage the reader has visibly marked by hand (underlined, highlighted, bracketed or margin-lined), copied the same way; empty string if nothing is marked.
+const PAGE_PROMPT = `This image shows text someone wants to keep a passage from. It may be a photo of a printed page (or two facing pages, possibly at an angle or curved), a screenshot of an e-reader, a web article, a document or a social post, or a photo of a screen.
+Transcribe the reading text exactly, word for word, in reading order.
+- One entry in "paragraphs" per paragraph of the text. Join lines within a paragraph, and rejoin words hyphenated across a line break. Follow columns in order.
+- Leave out everything that isn't the text itself: running heads, page numbers, phone status bars, app toolbars and buttons, reading-progress lines, menus, ads, like/share counts, and text from neighbouring pages that is only partly in frame.
+- Headings go in as their own short paragraphs. Footnotes and captions go in as their own paragraphs, after the body text.
+- "page": where this is in its source, as shown: a printed page number ("123", "123–124"), an e-reader location or page ("Location 1234", "Page 12 of 300"); empty string if none is shown.
+- "marked": the exact text of any passage the reader has marked (underlined, highlighted, bracketed or margin-lined by hand, or highlighted in an app), copied the same way; empty string if nothing is marked.
 Do not correct, summarise, or add anything.`;
 
 const PAGE_SCHEMA = {
@@ -52,7 +52,7 @@ const PAGE_SCHEMA = {
   additionalProperties: false,
 };
 
-const COVER_PROMPT = `This is a photo of a book: its cover, spine or title page.
+const COVER_PROMPT = `This is a photo or image of a book: its cover, spine, title page, or a store or library listing for it.
 Give the book's title (with subtitle after a colon, if there is one) and its author(s) as printed, in normal capitalisation.
 Use empty strings for anything you cannot read.`;
 

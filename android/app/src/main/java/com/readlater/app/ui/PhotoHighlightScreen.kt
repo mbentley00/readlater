@@ -7,6 +7,7 @@ import android.media.ExifInterface
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -37,6 +38,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -166,22 +168,34 @@ fun PhotoHighlightScreen(
         }
     }
 
-    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
-        if (!ok) return@rememberLauncherForActivityResult
+    /** Open an image (camera capture or picked) and go to the crop step. */
+    fun openForCrop(open: () -> java.io.InputStream?) {
         scope.launch {
-            val bmp = withContext(Dispatchers.Default) { runCatching { loadUpright(photoFile) }.getOrNull() }
-            if (bmp == null) snackbar.showSnackbar("Couldn't open the photo") else cropping = bmp
+            val bmp = withContext(Dispatchers.Default) { runCatching { loadUpright(open) }.getOrNull() }
+            if (bmp == null) snackbar.showSnackbar("Couldn't open that image") else cropping = bmp
         }
     }
+    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
+        if (ok) openForCrop { photoFile.inputStream() }
+    }
+    val gallery = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) openForCrop { context.contentResolver.openInputStream(uri) }
+    }
+    /** Whether the image being cropped came from the gallery (so Retake re-picks). */
+    var fromGallery by remember { mutableStateOf(false) }
     fun shoot(kind: String) {
         shooting = kind
+        fromGallery = false
         runCatching { camera.launch(photoUri) }
             .onFailure { scope.launch { snackbar.showSnackbar("No camera app available") } }
     }
-
-    // Straight to the camera on arrival: that's why the screen was opened.
-    var launched by rememberSaveable { mutableStateOf(false) }
-    LaunchedEffect(Unit) { if (!launched) { launched = true; shoot("page") } }
+    fun pick(kind: String) {
+        shooting = kind
+        fromGallery = true
+        runCatching {
+            gallery.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        }.onFailure { scope.launch { snackbar.showSnackbar("No image picker available") } }
+    }
 
     val book = books.firstOrNull { it.id == bookId }
     val canSave = busy == null && passage.isNotBlank() &&
@@ -192,8 +206,9 @@ fun PhotoHighlightScreen(
         CropPhoto(
             bitmap = bmp,
             title = if (shooting == "page") "Crop to the passage" else "Crop to the cover",
+            retakeLabel = if (fromGallery) "Choose another" else "Retake",
             onRotate = { cropping = rotate90(bmp) },
-            onRetake = { cropping = null; shoot(shooting) },
+            onRetake = { cropping = null; if (fromGallery) pick(shooting) else shoot(shooting) },
             onCancel = { cropping = null },
             onDone = { rect ->
                 val kind = shooting
@@ -218,8 +233,11 @@ fun PhotoHighlightScreen(
                     }
                 },
                 actions = {
+                    IconButton(enabled = busy == null, onClick = { pick("page") }) {
+                        Icon(Icons.Filled.PhotoLibrary, contentDescription = "Choose an image")
+                    }
                     IconButton(enabled = busy == null, onClick = { shoot("page") }) {
-                        Icon(Icons.Filled.CameraAlt, contentDescription = "Photograph a page")
+                        Icon(Icons.Filled.CameraAlt, contentDescription = "Take a photo")
                     }
                 }
             )
@@ -247,12 +265,25 @@ fun PhotoHighlightScreen(
                     Box(Modifier.fillMaxWidth().padding(vertical = 48.dp), contentAlignment = Alignment.Center) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Text(
-                                "Photograph the page with the passage you want to keep.",
+                                "Photograph a page with the passage you want to keep, or choose " +
+                                    "an image of text you already have — a screenshot, an e-reader " +
+                                    "page, an article.",
                                 textAlign = TextAlign.Center,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             Spacer(Modifier.height(16.dp))
-                            Button(onClick = { shoot("page") }) { Text("Photograph a page") }
+                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Button(onClick = { shoot("page") }) {
+                                    Icon(Icons.Filled.CameraAlt, contentDescription = null)
+                                    Spacer(Modifier.size(8.dp))
+                                    Text("Take a photo")
+                                }
+                                OutlinedButton(onClick = { pick("page") }) {
+                                    Icon(Icons.Filled.PhotoLibrary, contentDescription = null)
+                                    Spacer(Modifier.size(8.dp))
+                                    Text("Choose image")
+                                }
+                            }
                         }
                     }
                 }
@@ -349,10 +380,17 @@ fun PhotoHighlightScreen(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                OutlinedButton(enabled = busy == null, onClick = { shoot("cover") }) {
-                    Icon(Icons.Filled.CameraAlt, contentDescription = null)
-                    Spacer(Modifier.size(8.dp))
-                    Text("Photograph the cover")
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    OutlinedButton(enabled = busy == null, onClick = { shoot("cover") }) {
+                        Icon(Icons.Filled.CameraAlt, contentDescription = null)
+                        Spacer(Modifier.size(8.dp))
+                        Text("Photograph cover")
+                    }
+                    OutlinedButton(enabled = busy == null, onClick = { pick("cover") }) {
+                        Icon(Icons.Filled.PhotoLibrary, contentDescription = null)
+                        Spacer(Modifier.size(8.dp))
+                        Text("Cover image")
+                    }
                 }
             }
 
@@ -384,7 +422,9 @@ fun PhotoHighlightScreen(
                         }
                     }
                 ) { Text("Save highlight") }
-                OutlinedButton(enabled = busy == null, onClick = { shoot("page") }) { Text("Retake") }
+                OutlinedButton(enabled = busy == null, onClick = { if (fromGallery) pick("page") else shoot("page") }) {
+                    Text(if (fromGallery) "Another image" else "Retake")
+                }
             }
         }
     }
@@ -407,6 +447,7 @@ private enum class Grab { TL, TR, BL, BR, L, T, R, B, MOVE }
 private fun CropPhoto(
     bitmap: Bitmap,
     title: String,
+    retakeLabel: String,
     onRotate: () -> Unit,
     onRetake: () -> Unit,
     onCancel: () -> Unit,
@@ -439,7 +480,7 @@ private fun CropPhoto(
                 Modifier.fillMaxWidth().padding(16.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End)
             ) {
-                OutlinedButton(onClick = onRetake) { Text("Retake") }
+                OutlinedButton(onClick = onRetake) { Text(retakeLabel) }
                 OutlinedButton(onClick = { rect = CropRect(0f, 0f, 1f, 1f) }) { Text("Whole photo") }
                 Button(onClick = { onDone(rect) }) { Text("Use photo") }
             }
@@ -536,20 +577,22 @@ private fun CropPhoto(
     }
 }
 
-/** The camera's photo, upright (per its EXIF orientation) and at most 2000px
- *  on its long side: plenty for reading print, well under the server's 5 MB. */
-private fun loadUpright(file: File): Bitmap {
+/** An image (camera photo or picked file), upright per its EXIF orientation and
+ *  at most 2000px on its long side: plenty for reading text, well under the
+ *  server's 5 MB. [open] is called once per pass over the bytes. */
+private fun loadUpright(open: () -> java.io.InputStream?): Bitmap {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeFile(file.path, bounds)
+    open()?.use { BitmapFactory.decodeStream(it, null, bounds) }
     val longSide = maxOf(bounds.outWidth, bounds.outHeight)
     require(longSide > 0) { "not an image" }
     var sample = 1
     while (longSide / (sample * 2) >= 2000) sample *= 2
-    val raw = BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = sample })
+    val raw = open()?.use { BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample }) }
         ?: error("not an image")
-    val rotation = when (ExifInterface(file.path).getAttributeInt(
-        ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL
-    )) {
+    val orientation = runCatching {
+        open()?.use { ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL) }
+    }.getOrNull() ?: ExifInterface.ORIENTATION_NORMAL
+    val rotation = when (orientation) {
         ExifInterface.ORIENTATION_ROTATE_90 -> 90f
         ExifInterface.ORIENTATION_ROTATE_180 -> 180f
         ExifInterface.ORIENTATION_ROTATE_270 -> 270f

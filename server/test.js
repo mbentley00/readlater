@@ -162,7 +162,7 @@ function startMockAnthropic(port) {
       // Photo highlights (photo.js): an image in, structured JSON out.
       let text = LLM_HTML;
       if (body.includes('"type":"image"')) {
-        text = body.includes('cover, spine or title page')
+        text = body.includes('cover, spine, title page')
           ? JSON.stringify({ title: 'The Photographed Book', author: 'A. Writer' })
           : JSON.stringify({
             paragraphs: ['The first paragraph on the page.', 'A passage the reader underlined in pencil.'],
