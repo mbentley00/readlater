@@ -732,41 +732,95 @@ class Repository(
 
     // ---- photo highlights: a passage photographed in a printed book
 
-    suspend fun readPhotoPage(jpeg: ByteArray): Result<ApiClient.PhotoPage> =
-        withContext(Dispatchers.IO) { runCatching { api.readPhotoPage(jpeg) } }
+    /** A photo on its way to becoming a highlight. [text] is set once saved;
+     *  [error] when it failed (then [jpeg] is kept so it can be retried). */
+    data class PhotoJob(
+        val id: Long,
+        val bookTitle: String,
+        val state: State,
+        val text: String? = null,
+        val error: String? = null,
+        val articleId: String? = null,
+        internal val jpeg: ByteArray? = null,
+        internal val bookId: String? = null,
+        internal val byline: String? = null,
+    ) {
+        enum class State { READING, SAVED, FAILED }
+    }
+
+    private val _photoJobs = MutableStateFlow<List<PhotoJob>>(emptyList())
+    /** This session's photos, newest first. Survives leaving the screen; the
+     *  work runs on the app scope, so it carries on in the background. */
+    val photoJobs: kotlinx.coroutines.flow.StateFlow<List<PhotoJob>> = _photoJobs
+
+    private fun updateJob(id: Long, f: (PhotoJob) -> PhotoJob) {
+        _photoJobs.value = _photoJobs.value.map { if (it.id == id) f(it) else it }
+    }
+
+    /** Queue a cropped photo: read and filed under the book in the background.
+     *  The book is [bookId], or the one titled [title] (made on first use). */
+    fun queuePhotoHighlight(jpeg: ByteArray, bookId: String?, title: String, byline: String?) {
+        settings.lastPhotoBookTitle = title
+        settings.lastPhotoBookAuthor = byline.orEmpty()
+        if (bookId != null) settings.lastPhotoBookId = bookId
+        val job = PhotoJob(
+            id = System.nanoTime(), bookTitle = title, state = PhotoJob.State.READING,
+            jpeg = jpeg, bookId = bookId, byline = byline,
+        )
+        _photoJobs.value = listOf(job) + _photoJobs.value
+        runPhotoJob(job)
+    }
+
+    fun retryPhotoJob(id: Long) {
+        val job = _photoJobs.value.firstOrNull { it.id == id && it.state == PhotoJob.State.FAILED } ?: return
+        // A new book made by an earlier photo in this run is reused by title on the server.
+        updateJob(id) { it.copy(state = PhotoJob.State.READING, error = null) }
+        runPhotoJob(job)
+    }
+
+    fun dismissPhotoJob(id: Long) {
+        _photoJobs.value = _photoJobs.value.filterNot { it.id == id }
+    }
+
+    private fun runPhotoJob(job: PhotoJob) {
+        bgScope.launch {
+            try {
+                val (remote, clientId, bookTitle) = api.photoHighlight(
+                    job.jpeg ?: return@launch, job.bookId,
+                    if (job.bookId == null) job.bookTitle else null, job.byline,
+                )
+                // The book exists now: later photos go to it by id.
+                settings.lastPhotoBookId = remote.articleId
+                updateJob(job.id) {
+                    it.copy(state = PhotoJob.State.SAVED, text = remote.text, articleId = remote.articleId,
+                        bookTitle = bookTitle.ifBlank { it.bookTitle }, jpeg = null)
+                }
+                runCatching { syncNow() } // brings the book's article (new, or grown) down
+                highlightDao.upsert(
+                    HighlightEntity(
+                        clientId = clientId.ifBlank { UUID.randomUUID().toString() },
+                        serverId = remote.id,
+                        articleId = remote.articleId,
+                        text = remote.text,
+                        note = remote.note,
+                        paragraphIndex = remote.paragraphIndex,
+                        createdAt = remote.createdAt,
+                        synced = true
+                    )
+                )
+            } catch (e: Exception) {
+                updateJob(job.id) {
+                    it.copy(state = PhotoJob.State.FAILED, error = e.message ?: "Couldn't read the photo")
+                }
+            }
+        }
+    }
 
     suspend fun readPhotoCover(jpeg: ByteArray): Result<Pair<String, String>> =
         withContext(Dispatchers.IO) { runCatching { api.readPhotoCover(jpeg) } }
 
     suspend fun highlightBooks(): Result<List<ApiClient.HighlightBook>> =
         withContext(Dispatchers.IO) { runCatching { api.highlightBooks() } }
-
-    /** Files the passage on the server, then brings the book's article down
-     *  (it may be new, and its body grew) and stores the highlight locally,
-     *  already synced. Returns the book's article id. */
-    suspend fun addPhotoHighlight(
-        text: String, note: String?, page: String?,
-        articleId: String?, title: String?, byline: String?,
-    ): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
-            val (remote, clientId) = api.addPhotoHighlight(text, note, page, articleId, title, byline)
-            settings.lastPhotoBookId = remote.articleId
-            syncNow()
-            highlightDao.upsert(
-                HighlightEntity(
-                    clientId = clientId.ifBlank { UUID.randomUUID().toString() },
-                    serverId = remote.id,
-                    articleId = remote.articleId,
-                    text = remote.text,
-                    note = remote.note,
-                    paragraphIndex = remote.paragraphIndex,
-                    createdAt = remote.createdAt,
-                    synced = true
-                )
-            )
-            remote.articleId
-        }
-    }
 
     fun deleteHighlight(clientId: String, serverId: String?) {
         bgScope.launch {

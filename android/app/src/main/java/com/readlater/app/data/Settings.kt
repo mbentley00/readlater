@@ -159,6 +159,19 @@ class Settings(context: Context) {
             prefs.edit().putString(KEY_LAST_PHOTO_BOOK, value).apply()
         }
 
+    /** That book's title and author, so the photo screen can show it at once,
+     *  before the book list loads (and for a book not made yet). */
+    var lastPhotoBookTitle: String
+        get() = prefs.getString(KEY_LAST_PHOTO_TITLE, "").orEmpty()
+        set(value) {
+            prefs.edit().putString(KEY_LAST_PHOTO_TITLE, value).apply()
+        }
+    var lastPhotoBookAuthor: String
+        get() = prefs.getString(KEY_LAST_PHOTO_AUTHOR, "").orEmpty()
+        set(value) {
+            prefs.edit().putString(KEY_LAST_PHOTO_AUTHOR, value).apply()
+        }
+
     /** Article open when the app was last killed; "" = none. Used to resume on cold start. */
     var lastArticleId: String
         get() = prefs.getString(KEY_LAST_ARTICLE, "").orEmpty()
@@ -216,6 +229,8 @@ class Settings(context: Context) {
         const val KEY_LIST_SORT = "list_sort"
         const val KEY_LAST_ARTICLE = "last_article_id"
         const val KEY_LAST_PHOTO_BOOK = "last_photo_book_id"
+        const val KEY_LAST_PHOTO_TITLE = "last_photo_book_title"
+        const val KEY_LAST_PHOTO_AUTHOR = "last_photo_book_author"
         const val KEY_TTS_ENGINE = "tts_engine"
         const val KEY_TTS_VOICE = "tts_voice"
         const val KEY_SERVER_VOICE = "server_voice"

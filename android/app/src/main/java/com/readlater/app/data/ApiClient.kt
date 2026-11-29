@@ -743,27 +743,10 @@ class ApiClient(private val settings: Settings) {
         return parseHighlight(JSONObject(body))
     }
 
-    /** A photographed page read by the server: its paragraphs, the printed
-     *  page number ("" if none) and any passage marked by hand ("" if none). */
-    data class PhotoPage(val paragraphs: List<String>, val page: String, val marked: String)
-
     /** A book from GET /api/highlight-books (a Kindle import or a photo book). */
     data class HighlightBook(val id: String, val title: String, val byline: String?, val highlights: Int)
 
     private val jpegMediaType = "image/jpeg".toMediaType()
-
-    /** POST /api/photo/page with a JPEG of a printed page. */
-    suspend fun readPhotoPage(jpeg: ByteArray): PhotoPage {
-        val o = JSONObject(execute(
-            builder("/api/photo/page").post(jpeg.toRequestBody(jpegMediaType)).build(), uploadClient
-        ))
-        val arr = o.optJSONArray("paragraphs") ?: JSONArray()
-        return PhotoPage(
-            paragraphs = (0 until arr.length()).map { arr.getString(it) },
-            page = o.optString("page"),
-            marked = o.optString("marked"),
-        )
-    }
 
     /** POST /api/photo/cover with a JPEG of a cover → (title, author), either may be "". */
     suspend fun readPhotoCover(jpeg: ByteArray): Pair<String, String> {
@@ -782,26 +765,20 @@ class ApiClient(private val settings: Settings) {
         }
     }
 
-    /** POST /api/highlight-books/highlights — files [text] under the book [articleId],
-     *  or under the book titled [title] (made on first use). Returns the
-     *  highlight as stored, with its clientId. */
-    suspend fun addPhotoHighlight(
-        text: String, note: String?, page: String?,
-        articleId: String?, title: String?, byline: String?,
-    ): Pair<RemoteHighlight, String> {
-        val json = JSONObject().apply {
-            put("text", text)
-            if (!note.isNullOrBlank()) put("note", note)
-            if (!page.isNullOrBlank()) put("page", page)
-            if (articleId != null) put("articleId", articleId) else {
-                put("title", title.orEmpty())
-                if (!byline.isNullOrBlank()) put("byline", byline)
-            }
-        }
+    /** POST /api/highlight-books/photo — the server reads the (cropped) image
+     *  and files its marked passage, else all its text, under the book.
+     *  Returns the stored highlight, its clientId, and the book's title. */
+    suspend fun photoHighlight(
+        jpeg: ByteArray, articleId: String?, title: String?, byline: String?,
+    ): Triple<RemoteHighlight, String, String> {
+        fun enc(v: String) = URLEncoder.encode(v, "UTF-8")
+        val qs = if (articleId != null) "articleId=${enc(articleId)}"
+        else "title=${enc(title.orEmpty())}" + (byline?.takeIf { it.isNotBlank() }?.let { "&byline=${enc(it)}" } ?: "")
         val o = JSONObject(execute(
-            builder("/api/highlight-books/highlights").post(json.toString().toRequestBody(jsonMediaType)).build()
-        )).getJSONObject("highlight")
-        return parseHighlight(o) to o.optString("clientId")
+            builder("/api/highlight-books/photo?$qs").post(jpeg.toRequestBody(jpegMediaType)).build(), uploadClient
+        ))
+        val h = o.getJSONObject("highlight")
+        return Triple(parseHighlight(h), h.optString("clientId"), o.optJSONObject("article")?.optString("title").orEmpty())
     }
 
     /** DELETE /api/highlights/{id} */

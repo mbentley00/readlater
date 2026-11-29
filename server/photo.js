@@ -75,6 +75,9 @@ async function ask(buf, prompt, schema) {
   const response = await c.messages.create({
     model: MODEL,
     max_tokens: 8000,
+    // Transcription needs no reasoning: thinking off (allowed on Haiku 5.5 at
+    // effort high or below) is what makes a photo come back in seconds.
+    thinking: { type: 'disabled' },
     output_config: { effort: 'low', format: { type: 'json_schema', schema } },
     messages: [{
       role: 'user',

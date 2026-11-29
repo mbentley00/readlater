@@ -8,41 +8,34 @@ import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.material.icons.automirrored.filled.RotateRight
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalDensity
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.RotateRight
 import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -60,8 +53,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -69,12 +62,21 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import com.readlater.app.ReadLaterApp
 import com.readlater.app.data.ApiClient
+import com.readlater.app.data.Repository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -85,10 +87,11 @@ import java.io.File
 private const val NEW_BOOK = ""
 
 /**
- * Add a highlight from a printed book: photograph the page, keep the passage
- * you want (tap paragraphs, then trim the text), and file it under a book —
- * one already in the library, or a new one named by hand or by photographing
- * its cover. The server reads the photos (see server/photo.js).
+ * Add highlights from images of text: photograph a page (or choose a
+ * screenshot), crop to the passage, and go straight on to the next one. Each
+ * photo is read and filed in the background (Repository.queuePhotoHighlight):
+ * the passage is what the reader marked, else everything in the crop.
+ * The book defaults to the last one used.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -99,8 +102,10 @@ fun PhotoHighlightScreen(
     val context = LocalContext.current
     val app = context.applicationContext as ReadLaterApp
     val repo = app.repository
+    val settings = app.settings
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
+    val jobs by repo.photoJobs.collectAsState()
 
     // The camera writes into this file; FileProvider hands it the uri.
     val photoFile = remember {
@@ -110,65 +115,36 @@ fun PhotoHighlightScreen(
         FileProvider.getUriForFile(context, "${context.packageName}.photos", photoFile)
     }
 
-    var busy by remember { mutableStateOf<String?>(null) } // what we're waiting on, for the spinner
-    var page by remember { mutableStateOf<ApiClient.PhotoPage?>(null) }
-    val chosen = remember { mutableStateListOf<Int>() }     // paragraph indexes picked, in page order
-    var passage by rememberSaveable { mutableStateOf("") }
-    var note by rememberSaveable { mutableStateOf("") }
-    var pageNo by rememberSaveable { mutableStateOf("") }
-
+    // The book, prefilled from the last photo: shown at once from settings,
+    // then matched against the list when it loads.
     var books by remember { mutableStateOf<List<ApiClient.HighlightBook>>(emptyList()) }
-    var bookId by rememberSaveable { mutableStateOf(app.settings.lastPhotoBookId) }
-    var newTitle by rememberSaveable { mutableStateOf("") }
-    var newAuthor by rememberSaveable { mutableStateOf("") }
+    var bookId by rememberSaveable { mutableStateOf(settings.lastPhotoBookId) }
+    var title by rememberSaveable { mutableStateOf(settings.lastPhotoBookTitle) }
+    var author by rememberSaveable { mutableStateOf(settings.lastPhotoBookAuthor) }
     var pickerOpen by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
         repo.highlightBooks().onSuccess { list ->
             books = list
-            if (bookId.isNotEmpty() && list.none { it.id == bookId }) bookId = NEW_BOOK
+            list.firstOrNull { it.id == bookId }?.let { title = it.title; author = it.byline.orEmpty() }
+                ?: run { bookId = NEW_BOOK }
+        }
+    }
+    // A saved photo may have just made the book: pick it up by id.
+    LaunchedEffect(jobs) {
+        val made = jobs.firstOrNull { it.state == Repository.PhotoJob.State.SAVED && it.articleId != null }
+        if (made != null && bookId == NEW_BOOK && made.bookTitle.equals(title.trim(), ignoreCase = true)) {
+            bookId = made.articleId!!
+            repo.highlightBooks().onSuccess { books = it }
         }
     }
 
-    fun rebuildPassage(p: ApiClient.PhotoPage) {
-        passage = chosen.sorted().joinToString("\n\n") { p.paragraphs[it] }
-    }
-
-    /** What to do with the next photo the camera returns. */
+    /** "page" or "cover": what the image being taken/cropped is for. */
     var shooting by remember { mutableStateOf("page") }
-    /** The photo being cropped, upright and scaled down; null when not cropping. */
     var cropping by remember { mutableStateOf<Bitmap?>(null) }
+    var fromGallery by remember { mutableStateOf(false) }
 
-    fun send(kind: String, jpeg: ByteArray) {
-        scope.launch {
-            busy = if (kind == "page") "Reading the page…" else "Reading the cover…"
-            if (kind == "page") {
-                repo.readPhotoPage(jpeg)
-                    .onSuccess { p ->
-                        page = p
-                        pageNo = p.page
-                        chosen.clear()
-                        // Preselect what the reader marked by hand, if it is a
-                        // whole paragraph; otherwise offer the marked text as is.
-                        val markedIdx = p.paragraphs.indexOfFirst { it == p.marked }
-                        if (markedIdx >= 0) chosen.add(markedIdx)
-                        if (markedIdx >= 0 || p.marked.isBlank()) rebuildPassage(p) else passage = p.marked
-                        if (p.paragraphs.isEmpty()) snackbar.showSnackbar("No text found on that photo")
-                    }
-                    .onFailure { snackbar.showSnackbar(it.message ?: "Couldn't read the page") }
-            } else {
-                repo.readPhotoCover(jpeg)
-                    .onSuccess { (t, a) ->
-                        if (t.isBlank()) snackbar.showSnackbar("Couldn't make out a title — type it in")
-                        else { newTitle = t; newAuthor = a }
-                    }
-                    .onFailure { snackbar.showSnackbar(it.message ?: "Couldn't read the cover") }
-            }
-            busy = null
-        }
-    }
-
-    /** Open an image (camera capture or picked) and go to the crop step. */
     fun openForCrop(open: () -> java.io.InputStream?) {
         scope.launch {
             val bmp = withContext(Dispatchers.Default) { runCatching { loadUpright(open) }.getOrNull() }
@@ -181,25 +157,16 @@ fun PhotoHighlightScreen(
     val gallery = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) openForCrop { context.contentResolver.openInputStream(uri) }
     }
-    /** Whether the image being cropped came from the gallery (so Retake re-picks). */
-    var fromGallery by remember { mutableStateOf(false) }
     fun shoot(kind: String) {
-        shooting = kind
-        fromGallery = false
+        shooting = kind; fromGallery = false
         runCatching { camera.launch(photoUri) }
             .onFailure { scope.launch { snackbar.showSnackbar("No camera app available") } }
     }
     fun pick(kind: String) {
-        shooting = kind
-        fromGallery = true
-        runCatching {
-            gallery.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-        }.onFailure { scope.launch { snackbar.showSnackbar("No image picker available") } }
+        shooting = kind; fromGallery = true
+        runCatching { gallery.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
+            .onFailure { scope.launch { snackbar.showSnackbar("No image picker available") } }
     }
-
-    val book = books.firstOrNull { it.id == bookId }
-    val canSave = busy == null && passage.isNotBlank() &&
-        (book != null || newTitle.isNotBlank())
 
     cropping?.let { bmp ->
         BackHandler { cropping = null }
@@ -215,216 +182,192 @@ fun PhotoHighlightScreen(
                 cropping = null
                 scope.launch {
                     val jpeg = withContext(Dispatchers.Default) { cropToJpeg(bmp, rect) }
-                    send(kind, jpeg)
+                    if (kind == "page") {
+                        val known = books.firstOrNull { it.id == bookId }
+                        repo.queuePhotoHighlight(
+                            jpeg, known?.id, known?.title ?: title.trim(),
+                            (known?.byline ?: author.trim()).ifBlank { null }
+                        )
+                    } else {
+                        busy = "Reading the cover…"
+                        repo.readPhotoCover(jpeg)
+                            .onSuccess { (t, a) ->
+                                if (t.isBlank()) snackbar.showSnackbar("Couldn't make out a title — type it in")
+                                else { bookId = NEW_BOOK; title = t; author = a }
+                            }
+                            .onFailure { snackbar.showSnackbar(it.message ?: "Couldn't read the cover") }
+                        busy = null
+                    }
                 }
             }
         )
         return
     }
 
+    val known = books.firstOrNull { it.id == bookId }
+    val ready = busy == null && (known != null || title.isNotBlank())
+
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
             TopAppBar(
-                title = { Text("Highlight from a photo") },
+                title = { Text("Highlights from photos") },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                    }
-                },
-                actions = {
-                    IconButton(enabled = busy == null, onClick = { pick("page") }) {
-                        Icon(Icons.Filled.PhotoLibrary, contentDescription = "Choose an image")
-                    }
-                    IconButton(enabled = busy == null, onClick = { shoot("page") }) {
-                        Icon(Icons.Filled.CameraAlt, contentDescription = "Take a photo")
                     }
                 }
             )
         }
     ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .verticalScroll(rememberScrollState())
-                .padding(16.dp),
+        LazyColumn(
+            modifier = Modifier.fillMaxSize().padding(padding),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            busy?.let { msg ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                    Spacer(Modifier.size(12.dp))
-                    Text(msg, style = MaterialTheme.typography.bodyMedium)
-                }
-            }
-
-            val p = page
-            if (p == null) {
-                if (busy == null) {
-                    Box(Modifier.fillMaxWidth().padding(vertical = 48.dp), contentAlignment = Alignment.Center) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(
-                                "Photograph a page with the passage you want to keep, or choose " +
-                                    "an image of text you already have — a screenshot, an e-reader " +
-                                    "page, an article.",
-                                textAlign = TextAlign.Center,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+            // ---- which book
+            item(key = "book") {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ExposedDropdownMenuBox(expanded = pickerOpen, onExpandedChange = { pickerOpen = it }) {
+                        OutlinedTextField(
+                            value = known?.title ?: if (title.isNotBlank()) title else "New book…",
+                            onValueChange = {},
+                            readOnly = true,
+                            singleLine = true,
+                            label = { Text("Book") },
+                            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = pickerOpen) },
+                            modifier = Modifier.fillMaxWidth().menuAnchor()
+                        )
+                        ExposedDropdownMenu(expanded = pickerOpen, onDismissRequest = { pickerOpen = false }) {
+                            DropdownMenuItem(
+                                text = { Text("New book…") },
+                                onClick = { bookId = NEW_BOOK; title = ""; author = ""; pickerOpen = false }
                             )
-                            Spacer(Modifier.height(16.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                Button(onClick = { shoot("page") }) {
-                                    Icon(Icons.Filled.CameraAlt, contentDescription = null)
-                                    Spacer(Modifier.size(8.dp))
-                                    Text("Take a photo")
-                                }
-                                OutlinedButton(onClick = { pick("page") }) {
-                                    Icon(Icons.Filled.PhotoLibrary, contentDescription = null)
-                                    Spacer(Modifier.size(8.dp))
-                                    Text("Choose image")
-                                }
+                            for (b in books) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Text(b.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            val sub = listOfNotNull(
+                                                b.byline?.takeIf { it.isNotBlank() },
+                                                "${b.highlights} highlight${if (b.highlights == 1) "" else "s"}"
+                                            ).joinToString(" · ")
+                                            Text(sub, style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        }
+                                    },
+                                    onClick = {
+                                        bookId = b.id; title = b.title; author = b.byline.orEmpty()
+                                        pickerOpen = false
+                                    }
+                                )
                             }
                         }
                     }
-                }
-                return@Column
-            }
-
-            if (p.paragraphs.isNotEmpty()) {
-                Text("Tap the paragraphs to keep", style = MaterialTheme.typography.titleSmall)
-                p.paragraphs.forEachIndexed { i, para ->
-                    val on = i in chosen
-                    Card(
-                        modifier = Modifier.fillMaxWidth().clickable {
-                            if (on) chosen.remove(i) else chosen.add(i)
-                            rebuildPassage(p)
-                        },
-                        colors = if (on) CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.secondaryContainer
-                        ) else CardDefaults.cardColors()
-                    ) {
-                        Row(Modifier.padding(8.dp), verticalAlignment = Alignment.Top) {
-                            Checkbox(checked = on, onCheckedChange = null, modifier = Modifier.padding(4.dp))
-                            Text(para, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 6.dp))
-                        }
-                    }
-                }
-            }
-
-            OutlinedTextField(
-                value = passage,
-                onValueChange = { passage = it },
-                label = { Text("Highlight (trim to the part you want)") },
-                modifier = Modifier.fillMaxWidth(),
-                minLines = 3
-            )
-            OutlinedTextField(
-                value = note,
-                onValueChange = { note = it },
-                label = { Text("Note (optional)") },
-                modifier = Modifier.fillMaxWidth()
-            )
-            OutlinedTextField(
-                value = pageNo,
-                onValueChange = { pageNo = it },
-                label = { Text("Page") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            // ---- which book
-            ExposedDropdownMenuBox(expanded = pickerOpen, onExpandedChange = { pickerOpen = it }) {
-                OutlinedTextField(
-                    value = book?.title ?: "New book…",
-                    onValueChange = {},
-                    readOnly = true,
-                    label = { Text("Book") },
-                    trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = pickerOpen) },
-                    modifier = Modifier.fillMaxWidth().menuAnchor()
-                )
-                ExposedDropdownMenu(expanded = pickerOpen, onDismissRequest = { pickerOpen = false }) {
-                    DropdownMenuItem(
-                        text = { Text("New book…") },
-                        onClick = { bookId = NEW_BOOK; pickerOpen = false }
-                    )
-                    for (b in books) {
-                        DropdownMenuItem(
-                            text = {
-                                Column {
-                                    Text(b.title)
-                                    val sub = listOfNotNull(
-                                        b.byline?.takeIf { it.isNotBlank() },
-                                        "${b.highlights} highlight${if (b.highlights == 1) "" else "s"}"
-                                    ).joinToString(" · ")
-                                    Text(sub, style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
-                            },
-                            onClick = { bookId = b.id; pickerOpen = false }
+                    if (known == null) {
+                        OutlinedTextField(
+                            value = title, onValueChange = { title = it; bookId = NEW_BOOK },
+                            label = { Text("Title") }, singleLine = true, modifier = Modifier.fillMaxWidth()
                         )
+                        OutlinedTextField(
+                            value = author, onValueChange = { author = it },
+                            label = { Text("Author") }, singleLine = true, modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            OutlinedButton(enabled = busy == null, onClick = { shoot("cover") }) {
+                                Icon(Icons.Filled.CameraAlt, contentDescription = null)
+                                Spacer(Modifier.size(8.dp)); Text("Cover photo")
+                            }
+                            OutlinedButton(enabled = busy == null, onClick = { pick("cover") }) {
+                                Icon(Icons.Filled.PhotoLibrary, contentDescription = null)
+                                Spacer(Modifier.size(8.dp)); Text("Cover image")
+                            }
+                        }
                     }
-                }
-            }
-            if (book == null) {
-                OutlinedTextField(
-                    value = newTitle,
-                    onValueChange = { newTitle = it },
-                    label = { Text("Title") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = newAuthor,
-                    onValueChange = { newAuthor = it },
-                    label = { Text("Author") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    OutlinedButton(enabled = busy == null, onClick = { shoot("cover") }) {
-                        Icon(Icons.Filled.CameraAlt, contentDescription = null)
-                        Spacer(Modifier.size(8.dp))
-                        Text("Photograph cover")
-                    }
-                    OutlinedButton(enabled = busy == null, onClick = { pick("cover") }) {
-                        Icon(Icons.Filled.PhotoLibrary, contentDescription = null)
-                        Spacer(Modifier.size(8.dp))
-                        Text("Cover image")
+                    busy?.let { msg ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.size(10.dp))
+                            Text(msg, style = MaterialTheme.typography.bodyMedium)
+                        }
                     }
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Button(
-                    enabled = canSave,
-                    onClick = {
-                        scope.launch {
-                            busy = "Saving…"
-                            val r = repo.addPhotoHighlight(
-                                text = passage.trim(), note = note.trim().ifBlank { null },
-                                page = pageNo.trim().ifBlank { null },
-                                articleId = book?.id,
-                                title = if (book == null) newTitle.trim() else null,
-                                byline = if (book == null) newAuthor.trim().ifBlank { null } else null,
-                            )
-                            busy = null
-                            r.onSuccess { articleId ->
-                                val title = book?.title ?: newTitle.trim()
-                                // Ready for the next page of the same book.
-                                bookId = articleId
-                                page = null; chosen.clear(); passage = ""; note = ""; pageNo = ""
-                                repo.highlightBooks().onSuccess { books = it }
-                                val res = snackbar.showSnackbar(
-                                    "Saved to $title", actionLabel = "Open", withDismissAction = true
-                                )
-                                if (res == androidx.compose.material3.SnackbarResult.ActionPerformed) onOpenArticle(articleId)
-                            }.onFailure { snackbar.showSnackbar(it.message ?: "Couldn't save the highlight") }
+            // ---- add a passage
+            item(key = "capture") {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Button(enabled = ready, onClick = { shoot("page") }) {
+                            Icon(Icons.Filled.CameraAlt, contentDescription = null)
+                            Spacer(Modifier.size(8.dp)); Text("Take a photo")
+                        }
+                        OutlinedButton(enabled = ready, onClick = { pick("page") }) {
+                            Icon(Icons.Filled.PhotoLibrary, contentDescription = null)
+                            Spacer(Modifier.size(8.dp)); Text("Choose image")
                         }
                     }
-                ) { Text("Save highlight") }
-                OutlinedButton(enabled = busy == null, onClick = { if (fromGallery) pick("page") else shoot("page") }) {
-                    Text(if (fromGallery) "Another image" else "Retake")
+                    Text(
+                        if (ready) "Crop to the passage — it's read and saved in the background, so you can go straight on to the next."
+                        else "Choose or name the book first.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
+            }
+
+            // ---- this session's photos
+            items(jobs, key = { it.id }) { job ->
+                PhotoJobCard(
+                    job = job,
+                    onOpen = { job.articleId?.let(onOpenArticle) },
+                    onRetry = { repo.retryPhotoJob(job.id) },
+                    onDismiss = { repo.dismissPhotoJob(job.id) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PhotoJobCard(
+    job: Repository.PhotoJob,
+    onOpen: () -> Unit,
+    onRetry: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val saved = job.state == Repository.PhotoJob.State.SAVED
+    Card(modifier = Modifier.fillMaxWidth().clickable(enabled = saved, onClick = onOpen)) {
+        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.Top) {
+            Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
+                when (job.state) {
+                    Repository.PhotoJob.State.READING ->
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                    Repository.PhotoJob.State.SAVED ->
+                        Icon(Icons.Filled.CheckCircle, contentDescription = "Saved", tint = MaterialTheme.colorScheme.primary)
+                    Repository.PhotoJob.State.FAILED ->
+                        Icon(Icons.Filled.ErrorOutline, contentDescription = "Failed", tint = MaterialTheme.colorScheme.error)
+                }
+            }
+            Spacer(Modifier.size(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(job.bookTitle, style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    when (job.state) {
+                        Repository.PhotoJob.State.READING -> "Reading…"
+                        Repository.PhotoJob.State.SAVED -> "“${job.text}”"
+                        Repository.PhotoJob.State.FAILED -> job.error ?: "Couldn't read the photo"
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    maxLines = 4, overflow = TextOverflow.Ellipsis
+                )
+            }
+            if (job.state == Repository.PhotoJob.State.FAILED) {
+                IconButton(onClick = onRetry) { Icon(Icons.Filled.Refresh, contentDescription = "Retry") }
+            }
+            if (job.state != Repository.PhotoJob.State.READING) {
+                IconButton(onClick = onDismiss) { Icon(Icons.Filled.Close, contentDescription = "Dismiss") }
             }
         }
     }
@@ -578,7 +521,7 @@ private fun CropPhoto(
 }
 
 /** An image (camera photo or picked file), upright per its EXIF orientation and
- *  at most 2000px on its long side: plenty for reading text, well under the
+ *  at most 1568px on its long side: plenty for reading text, well under the
  *  server's 5 MB. [open] is called once per pass over the bytes. */
 private fun loadUpright(open: () -> java.io.InputStream?): Bitmap {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -586,7 +529,7 @@ private fun loadUpright(open: () -> java.io.InputStream?): Bitmap {
     val longSide = maxOf(bounds.outWidth, bounds.outHeight)
     require(longSide > 0) { "not an image" }
     var sample = 1
-    while (longSide / (sample * 2) >= 2000) sample *= 2
+    while (longSide / (sample * 2) >= 1568) sample *= 2
     val raw = open()?.use { BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample }) }
         ?: error("not an image")
     val orientation = runCatching {
@@ -598,7 +541,7 @@ private fun loadUpright(open: () -> java.io.InputStream?): Bitmap {
         ExifInterface.ORIENTATION_ROTATE_270 -> 270f
         else -> 0f
     }
-    val scale = minOf(1f, 2000f / maxOf(raw.width, raw.height))
+    val scale = minOf(1f, 1568f / maxOf(raw.width, raw.height))
     if (scale >= 1f && rotation == 0f) return raw
     val m = Matrix().apply { postScale(scale, scale); postRotate(rotation) }
     return Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true).also { if (it !== raw) raw.recycle() }

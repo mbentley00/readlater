@@ -1208,6 +1208,15 @@ async function main() {
     assert.strictEqual(paras[ph.paragraphIndex], 'Photographed into the Kindle book.', 'and its highlight still points at it');
     r = await api('POST', '/api/highlight-books/highlights', { articleId: 'orphan01', text: 'x' });
     assert.strictEqual(r.status, 404, 'only highlight books accept photo highlights');
+    // one call: read the photo and file the marked passage (the phone's background queue)
+    r = await postImage(`/api/highlight-books/photo?articleId=${photoBookId}`, jpeg);
+    assert.strictEqual(r.status, 201, 'photo read and filed in one call');
+    assert.strictEqual(r.body.highlight.text, 'A passage the reader underlined in pencil.', 'the marked passage is the highlight');
+    assert.strictEqual(r.body.highlight.location, '42', 'page number kept');
+    assert.strictEqual(r.body.marked, true);
+    r = await postImage('/api/highlight-books/photo?title=' + encodeURIComponent('Another Photo Book'), jpeg);
+    assert.strictEqual(r.status, 201, 'one-call photo makes a new book by title');
+    assert.strictEqual(r.body.article.title, 'Another Photo Book');
     console.log('  Photo highlights ✔');
     r = await api('POST', '/api/import/kindle', { title: '', highlights: [] });
     assert.strictEqual(r.status, 400, 'kindle import requires a title');

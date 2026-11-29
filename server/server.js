@@ -595,6 +595,70 @@ function ogImage(pageHtml, baseUrl) {
 }
 
 /**
+ * File a passage from a printed book (photographed on the phone) under a book:
+ * the Kindle or photo book [b.articleId], or the book titled [b.title] (reused
+ * if one has that title, else made). Appended Kindle-style — sections split by
+ * <hr>, one <p> per passage — with a highlight row on it. Returns
+ * {status, body}; retrying the same passage returns the existing highlight.
+ */
+function filePhotoHighlight(userId, b) {
+  const text = sanitizeString(b.text, 20000);
+  if (!text || !text.trim()) return { status: 400, body: { error: 'text is required' } };
+  const note = sanitizeString(b.note, 20000) || null;
+  const page = sanitizeString(b.page, 40) || null;
+  let a = null;
+  if (b.articleId) {
+    a = store.getArticle(String(b.articleId), userId);
+    if (!a || !['kindle', 'photo'].includes(a.source)) return { status: 404, body: { error: 'book not found' } };
+  } else {
+    const title = sanitizeString(b.title, 300);
+    if (!title || !title.trim()) return { status: 400, body: { error: 'articleId or title is required' } };
+    const byline = sanitizeString(b.byline, 200) || null;
+    // The same book typed twice, or a Kindle book named by hand: reuse it.
+    const want = title.trim().toLowerCase();
+    const match = store.highlightBooks(userId).find((k) => String(k.title).trim().toLowerCase() === want);
+    if (match) a = store.getArticle(match.id, userId);
+    if (!a) {
+      const now = Date.now();
+      a = {
+        id: newId(), userId: userId,
+        url: 'book:' + crypto.createHash('sha256').update(`${want}|${(byline || '').toLowerCase()}`).digest('hex').slice(0, 24),
+        // Archived like Kindle books: a record of something read, not a
+        // queue item. The highlights pages ignore archived state.
+        savedAt: now, archived: true, favorite: false, readParagraph: 0,
+        source: 'photo',
+        title: title.trim(), byline, siteName: 'Book', excerpt: '', html: '', textContent: '', updatedAt: now,
+      };
+      store.insertArticle(a);
+      a = store.getArticle(a.id, userId);
+    }
+  }
+  const clientId = 'photo-' + crypto.createHash('sha256').update(`${a.id}|${text}`).digest('hex').slice(0, 24);
+  const dup = store.highlightByClientId(userId, clientId);
+  if (dup) return { status: 200, body: { article: pubArticle(a), highlight: dup } };
+  // Kindle-style body: sections split by <hr>, one <p> per passage, and a
+  // highlight's paragraphIndex counts <p>s only (headings don't count).
+  const oldHtml = String(a.html || '');
+  const paragraphIndex = (oldHtml.match(/<p[\s>]/g) || []).length;
+  const section = (page ? `<h2>Page ${escapeText(page)}</h2>\n` : '') + `<p>${escapeText(text)}</p>`;
+  const now = Date.now();
+  store.updateArticleContent(a.id, {
+    title: a.title, byline: a.byline, siteName: a.siteName,
+    excerpt: a.excerpt || sanitizeString(text.replace(/\s+/g, ' ').trim(), 300),
+    html: oldHtml.trim() ? `${oldHtml}\n<hr>\n${section}` : section,
+    textContent: `${a.textContent || ''} ${text}`.trim().slice(0, 500000),
+    updatedAt: now,
+  });
+  const h = {
+    id: newId(), userId: userId, clientId, articleId: a.id,
+    text, note, paragraphIndex, location: page, createdAt: now,
+  };
+  store.insertHighlight(h);
+  console.log(`highlight saved [photo] into "${a.title}"`);
+  return { status: 201, body: { article: pubArticle(store.getArticle(a.id, userId)), highlight: h } };
+}
+
+/**
  * A PDF re-imported over its earlier article may be paragraphed differently
  * (the splitter now honours first-line indents). Move the reading/listening
  * positions and highlight anchors from [old] to the same text in [newHtml].
@@ -2366,6 +2430,8 @@ const server = http.createServer(async (req, res) => {
     //   POST /api/highlight-books/highlights {text, note?, page?, articleId? | title, byline?}
     //        → {article, highlight}. Appends the passage to that book's article
     //          (a Kindle book, or a photo book made here on first use).
+    //   POST /api/highlight-books/photo?articleId=… | ?title=…&byline=…  <image bytes>
+    //        → the same, after reading the image (marked passage, else all its text).
     if (req.method === 'POST' && parts[1] === 'photo' && parts.length === 3
         && (parts[2] === 'page' || parts[2] === 'cover')) {
       let buf;
@@ -2387,60 +2453,37 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && parts[1] === 'highlight-books' && parts.length === 3 && parts[2] === 'highlights') {
       const b = parseBody(await readBody(req), req.headers['content-type']);
-      const text = sanitizeString(b.text, 20000);
-      if (!text || !text.trim()) return json(res, 400, { error: 'text is required' });
-      const note = sanitizeString(b.note, 20000) || null;
-      const page = sanitizeString(b.page, 40) || null;
-      let a = null;
-      if (b.articleId) {
-        a = store.getArticle(String(b.articleId), user.id);
-        if (!a || !['kindle', 'photo'].includes(a.source)) return json(res, 404, { error: 'book not found' });
-      } else {
-        const title = sanitizeString(b.title, 300);
-        if (!title || !title.trim()) return json(res, 400, { error: 'articleId or title is required' });
-        const byline = sanitizeString(b.byline, 200) || null;
-        // The same book typed twice, or a Kindle book named by hand: reuse it.
-        const want = title.trim().toLowerCase();
-        const match = store.highlightBooks(user.id).find((k) => String(k.title).trim().toLowerCase() === want);
-        if (match) a = store.getArticle(match.id, user.id);
-        if (!a) {
-          const now = Date.now();
-          a = {
-            id: newId(), userId: user.id,
-            url: 'book:' + crypto.createHash('sha256').update(`${want}|${(byline || '').toLowerCase()}`).digest('hex').slice(0, 24),
-            // Archived like Kindle books: a record of something read, not a
-            // queue item. The highlights pages ignore archived state.
-            savedAt: now, archived: true, favorite: false, readParagraph: 0,
-            source: 'photo',
-            title: title.trim(), byline, siteName: 'Book', excerpt: '', html: '', textContent: '', updatedAt: now,
-          };
-          store.insertArticle(a);
-          a = store.getArticle(a.id, user.id);
-        }
+      const r = filePhotoHighlight(user.id, b);
+      return json(res, r.status, r.body);
+    }
+    // One call from the phone's background queue: read the cropped image and
+    // file what it says. The passage is whatever the reader marked, else all
+    // the text in the crop (the crop is the selection). Book fields in the
+    // query string, image bytes as the body.
+    if (req.method === 'POST' && parts[1] === 'highlight-books' && parts.length === 3 && parts[2] === 'photo') {
+      let buf;
+      try {
+        buf = await readBodyBuffer(req, 8 * 1024 * 1024);
+      } catch {
+        return json(res, 413, { error: 'image is too large' });
       }
-      const clientId = 'photo-' + crypto.createHash('sha256').update(`${a.id}|${text}`).digest('hex').slice(0, 24);
-      const dup = store.highlightByClientId(user.id, clientId);
-      if (dup) return json(res, 200, { article: pubArticle(a), highlight: dup });
-      // Kindle-style body: sections split by <hr>, one <p> per passage, and a
-      // highlight's paragraphIndex counts <p>s only (headings don't count).
-      const oldHtml = String(a.html || '');
-      const paragraphIndex = (oldHtml.match(/<p[\s>]/g) || []).length;
-      const section = (page ? `<h2>Page ${escapeText(page)}</h2>\n` : '') + `<p>${escapeText(text)}</p>`;
-      const now = Date.now();
-      store.updateArticleContent(a.id, {
-        title: a.title, byline: a.byline, siteName: a.siteName,
-        excerpt: a.excerpt || sanitizeString(text.replace(/\s+/g, ' ').trim(), 300),
-        html: oldHtml.trim() ? `${oldHtml}\n<hr>\n${section}` : section,
-        textContent: `${a.textContent || ''} ${text}`.trim().slice(0, 500000),
-        updatedAt: now,
+      let read;
+      try {
+        read = await photo.readPage(buf);
+      } catch (e) {
+        console.error(`photo highlight: ${e.message}`);
+        return json(res, e.status || 502, { error: e.status ? e.message : 'the photo could not be read' });
+      }
+      const text = read.marked || read.paragraphs.join('\n\n');
+      if (!text.trim()) return json(res, 422, { error: 'no text found in the photo' });
+      const q = url.searchParams;
+      const r = filePhotoHighlight(user.id, {
+        text, page: read.page, note: q.get('note') || undefined,
+        articleId: q.get('articleId') || undefined,
+        title: q.get('title') || undefined, byline: q.get('byline') || undefined,
       });
-      const h = {
-        id: newId(), userId: user.id, clientId, articleId: a.id,
-        text, note, paragraphIndex, location: page, createdAt: now,
-      };
-      store.insertHighlight(h);
-      console.log(`highlight saved [photo] into "${a.title}"`);
-      return json(res, 201, { article: pubArticle(store.getArticle(a.id, user.id)), highlight: h });
+      if (r.body && typeof r.body === 'object') r.body.marked = !!read.marked;
+      return json(res, r.status, r.body);
     }
 
     // ---- saved views (named filter sets shown as tabs in the clients)
