@@ -159,9 +159,19 @@ function startMockAnthropic(port) {
     req.on('data', (c) => { body += c; });
     req.on('end', () => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
+      // Photo highlights (photo.js): an image in, structured JSON out.
+      let text = LLM_HTML;
+      if (body.includes('"type":"image"')) {
+        text = body.includes('cover, spine or title page')
+          ? JSON.stringify({ title: 'The Photographed Book', author: 'A. Writer' })
+          : JSON.stringify({
+            paragraphs: ['The first paragraph on the page.', 'A passage the reader underlined in pencil.'],
+            page: '42', marked: 'A passage the reader underlined in pencil.',
+          });
+      }
       res.end(JSON.stringify({
         id: 'msg_mock', type: 'message', role: 'assistant', model: 'claude-haiku-4-5',
-        content: [{ type: 'text', text: LLM_HTML }],
+        content: [{ type: 'text', text }],
         stop_reason: 'end_turn', stop_sequence: null,
         usage: { input_tokens: 100, output_tokens: 100 },
       }));
@@ -1150,6 +1160,55 @@ async function main() {
     r = await api('GET', `/api/articles/${kindleId}/highlights`);
     assert.strictEqual(r.body.highlights.length, 2, 'still two highlights after relocating');
     assert.ok(r.body.highlights.some((h) => h.location === '999'), 'new location stored on the same row');
+
+    // ---- photo highlights: read a page / cover, then file the passage
+    const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(64)]);
+    const postImage = async (p, buf) => {
+      const res = await fetch(BASE + p, { method: 'POST', headers: { Authorization: HEADERS.Authorization }, body: buf });
+      return { status: res.status, body: await res.json() };
+    };
+    r = await postImage('/api/photo/page', jpeg);
+    assert.strictEqual(r.status, 200, 'page photo read');
+    assert.strictEqual(r.body.page, '42');
+    assert.strictEqual(r.body.marked, 'A passage the reader underlined in pencil.');
+    assert.strictEqual(r.body.paragraphs.length, 2);
+    r = await postImage('/api/photo/cover', jpeg);
+    assert.deepStrictEqual(r.body, { title: 'The Photographed Book', author: 'A. Writer' }, 'cover photo read');
+    r = await postImage('/api/photo/page', Buffer.from('not an image'));
+    assert.strictEqual(r.status, 400, 'non-image rejected');
+    // a new book, by title
+    r = await api('POST', '/api/highlight-books/highlights',
+      { title: 'The Photographed Book', byline: 'A. Writer', text: 'First photographed passage.', page: '42' });
+    assert.strictEqual(r.status, 201, 'photo highlight saved into a new book');
+    const photoBookId = r.body.article.id;
+    assert.strictEqual(r.body.article.source, 'photo');
+    assert.strictEqual(r.body.highlight.paragraphIndex, 0);
+    // the same title again (any case) lands in the same book, next paragraph
+    r = await api('POST', '/api/highlight-books/highlights',
+      { title: 'the photographed book', text: 'Second passage.', note: 'my thought' });
+    assert.strictEqual(r.body.article.id, photoBookId, 'same title reuses the book');
+    assert.strictEqual(r.body.highlight.paragraphIndex, 1, 'appended after the first passage');
+    r = await api('POST', '/api/highlight-books/highlights', { articleId: photoBookId, text: 'Second passage.' });
+    assert.strictEqual(r.status, 200, 'retrying the same passage does not duplicate it');
+    r = await api('GET', `/api/articles/${photoBookId}`);
+    assert.strictEqual(r.body.html,
+      '<h2>Page 42</h2>\n<p>First photographed passage.</p>\n<hr>\n<p>Second passage.</p>', 'book body holds both passages');
+    // into an existing Kindle book; a Kindle re-scrape keeps it
+    r = await api('POST', '/api/highlight-books/highlights', { articleId: kindleId, text: 'Photographed into the Kindle book.', page: '7' });
+    assert.strictEqual(r.status, 201, 'photo highlight saved into a Kindle book');
+    r = await api('GET', '/api/highlight-books');
+    assert.ok(r.body.books.some((b) => b.id === kindleId && b.source === 'kindle'), 'Kindle book listed');
+    assert.ok(r.body.books.some((b) => b.id === photoBookId && b.highlights === 2), 'photo book listed with its count');
+    r = await api('POST', '/api/import/kindle', kindlePayload);
+    r = await api('GET', `/api/articles/${kindleId}`);
+    assert.ok(r.body.html.includes('Photographed into the Kindle book.'), 'Kindle re-import keeps the photographed passage');
+    const paras = [...r.body.html.matchAll(/<p>([\s\S]*?)<\/p>/g)].map((m) => m[1]);
+    r = await api('GET', `/api/articles/${kindleId}/highlights`);
+    const ph = r.body.highlights.find((h) => h.text === 'Photographed into the Kindle book.');
+    assert.strictEqual(paras[ph.paragraphIndex], 'Photographed into the Kindle book.', 'and its highlight still points at it');
+    r = await api('POST', '/api/highlight-books/highlights', { articleId: 'orphan01', text: 'x' });
+    assert.strictEqual(r.status, 404, 'only highlight books accept photo highlights');
+    console.log('  Photo highlights ✔');
     r = await api('POST', '/api/import/kindle', { title: '', highlights: [] });
     assert.strictEqual(r.status, 400, 'kindle import requires a title');
     // a runaway highlight (mis-tap spanning >3 pages, ~5000+ chars) is dropped
@@ -2234,6 +2293,63 @@ function testYouTube() {
   console.log('  YouTube transcripts (parsing) ✔');
 }
 
+function testPdfPageFurniture() {
+  const { cleanPdfParagraphs } = require('./pdf');
+  const stamp = 'This is a portion of the eBook at doi:10.7551/mitpress/15504.001.0001';
+  const dl = (n) => `Downloaded from direct.mit.edu/books/oa-monograph/chapter-pdf/2640256/c${n}.pdf by guest on 23 November 2026`;
+  const paras = [
+    'Meet the Family',
+    `The difference between the 400 and 800 1 Do You Need a Computer at Home? ${stamp}`, dl(1), '10 Chapter 1',
+    'may be interpreted as a marketing strategy.',
+    `Photo by Bilby, no changes made. ${stamp}`, dl(2), 'Do You Need a Computer at Home? 11',
+    'A new paragraph after the break.',
+    `It was literally a list of resolutions that are, ${stamp}`, dl(3), '12 Chapter 1',
+    'Layer by layer.',
+    '10 GRAPHICS 3', '20 COLOR 1',
+    `Another page. ${stamp}`, dl(4), 'Do You Need a Computer at Home? 13',
+    `The end. ${stamp}`, dl(5), '14 Chapter 1', 'Do You Need a Computer at Home? 15',
+    'This is a section of doi:10.7551/mitpress/15504.001.0001',
+  ];
+  const { paras: out, map } = cleanPdfParagraphs(paras);
+  assert.deepStrictEqual(out, [
+    'Meet the Family',
+    'The difference between the 400 and 800 may be interpreted as a marketing strategy.',
+    'Photo by Bilby, no changes made.',
+    'A new paragraph after the break.',
+    'It was literally a list of resolutions that are, Layer by layer.',
+    '10 GRAPHICS 3', '20 COLOR 1',
+    'Another page.',
+    'The end.',
+  ], 'stamps and running heads dropped, page-split sentences rejoined');
+  assert.strictEqual(map.length, paras.length);
+  assert.strictEqual(map[4], 1, 'continuation maps onto the rejoined paragraph');
+  assert.strictEqual(map[8], 3);
+  assert.strictEqual(map[13], 5, 'code lines kept in place');
+  const col = cleanPdfParagraphs([
+    'Body text.', 'Figure 2. Photo, Creative Commons Attribution license.', 'More body.',
+    'At the End of the Rainbow', 'By: Paweł Grabarczyk',
+    'Citation: At the End of the Rainbow By: DOI: ISBN (electronic): Publisher: Published: Paweł Grabarczyk',
+    'The MIT Press 2026 10.7551/mitpress/15504.001.0001 9780262055093',
+    '© 2026 Massachusetts Institute of Technology',
+    'This work is subject to a Creative Commons CC- BY- NC- ND license.',
+    'ISBN: 978-0-262-05469-0',
+    'EU Authorised Representative: Easy Access System Europe | Email: x MIT Press Direct',
+  ]);
+  assert.deepStrictEqual(col.paras, ['Body text.', 'Figure 2. Photo, Creative Commons Attribution license.', 'More body.'],
+    'MIT Press Direct colophon dropped');
+  assert.strictEqual(col.map[10], 2);
+  const { reanchor } = require('./pdf');
+  const oldP = ['Title', 'First para. Second para starts here and goes on. Third para is here too.', 'Last one-para.'];
+  const newP = ['Title', 'First para.', 'Second para starts here and goes on.', 'Third para is here too.', 'Last one para.'];
+  const r = reanchor(oldP, newP);
+  assert.strictEqual(r.para(0), 0);
+  assert.strictEqual(r.para(1), 1, 'old paragraph maps to where its opening words now are');
+  assert.strictEqual(r.para(2), 4, 'hyphen/space differences ignored');
+  assert.strictEqual(r.text('Third para is here', 1), 3, 'highlight follows its text');
+  assert.strictEqual(r.text('nowhere to be found', 2), 4, 'falls back to its paragraph');
+  console.log('PDF page furniture ✔');
+}
+
 function testRepeatedBlocks() {
   const { applyRepeatedBlocks } = require('./skip');
   const cap = 'Caffé Toscana on 42nd Street is operating out of a sidewalk newsstand. <span>Photo: Anne Kadet</span>';
@@ -2870,6 +2986,7 @@ testTranscriptShaping();
 testEmailNormalization();
 testYouTube();
 testRepeatedBlocks();
+testPdfPageFurniture();
 testEconomistEndMark();
 testNewYorkerCartoons();
 testChunkedBodyMerge();

@@ -14,6 +14,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material3.Card
@@ -46,7 +47,8 @@ import kotlinx.coroutines.launch
 @Composable
 fun HighlightsScreen(
     onBack: () -> Unit,
-    onOpenArticle: (String) -> Unit
+    onOpenArticle: (String) -> Unit,
+    onPhotoHighlight: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val app = context.applicationContext as ReadLaterApp
@@ -74,6 +76,9 @@ fun HighlightsScreen(
                     }
                 },
                 actions = {
+                    IconButton(onClick = onPhotoHighlight) {
+                        Icon(Icons.Filled.CameraAlt, contentDescription = "Highlight from a photo")
+                    }
                     IconButton(
                         enabled = all.isNotEmpty(),
                         onClick = {
@@ -97,7 +102,7 @@ fun HighlightsScreen(
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = "No highlights yet. Long-press a paragraph in the reader to create one.",
+                    text = "No highlights yet. Long-press a paragraph in the reader to create one, or tap the camera to photograph a passage in a printed book.",
                     style = MaterialTheme.typography.bodyMedium,
                     textAlign = TextAlign.Center,
                     color = MaterialTheme.colorScheme.onSurfaceVariant

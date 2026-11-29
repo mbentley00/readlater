@@ -151,6 +151,14 @@ class Settings(context: Context) {
             prefs.edit().putLong(KEY_LAST_SYNC, value).apply()
         }
 
+    /** The book the last photographed highlight went into ("" = none), so a
+     *  run of photos from one book doesn't need it picked every time. */
+    var lastPhotoBookId: String
+        get() = prefs.getString(KEY_LAST_PHOTO_BOOK, "").orEmpty()
+        set(value) {
+            prefs.edit().putString(KEY_LAST_PHOTO_BOOK, value).apply()
+        }
+
     /** Article open when the app was last killed; "" = none. Used to resume on cold start. */
     var lastArticleId: String
         get() = prefs.getString(KEY_LAST_ARTICLE, "").orEmpty()
@@ -207,6 +215,7 @@ class Settings(context: Context) {
         const val KEY_AUTO_DOWNLOAD_SEEN = "auto_download_seen"
         const val KEY_LIST_SORT = "list_sort"
         const val KEY_LAST_ARTICLE = "last_article_id"
+        const val KEY_LAST_PHOTO_BOOK = "last_photo_book_id"
         const val KEY_TTS_ENGINE = "tts_engine"
         const val KEY_TTS_VOICE = "tts_voice"
         const val KEY_SERVER_VOICE = "server_voice"

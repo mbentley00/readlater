@@ -64,6 +64,18 @@
             android:taskAffinity="" />
 
         <!-- Hands this app's server sign-in to the other app of the pair. -->
+        <!-- Hands the camera app a file to write a photographed page or
+             cover into (PhotoHighlightScreen). -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.photos"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/photo_paths" />
+        </provider>
+
         <provider
             android:name=".AccountProvider"
             android:authorities="${applicationId}.account"

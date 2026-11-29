@@ -1055,6 +1055,53 @@ function open(dataDir) {
     if (fixed) console.log(`episodes: took the ads out of ${fixed} preview(s)`);
   }
 
+  // PDFs imported before pdf.js learned to drop page furniture (MIT Press's
+  // "Downloaded from direct.mit.edu… by guest" stamps, running heads) keep it
+  // in their paragraphs. Re-clean them; reading/listening positions and
+  // highlight paragraph indexes follow the paragraphs they pointed at.
+  if (sqlite.pragma('user_version', { simple: true }) < 8) {
+    const { cleanPdfParagraphs } = require('./pdf');
+    const rids = metaReady
+      ? sqlite.prepare("SELECT rid FROM article_meta WHERE url LIKE 'pdf:%'").all().map((r) => r.rid)
+      : sqlite.prepare("SELECT rowid AS rid FROM articles WHERE url LIKE 'pdf:%'").all().map((r) => r.rid);
+    const get = sqlite.prepare('SELECT id, html, readParagraph, ttsParagraph FROM articles WHERE rowid = ?');
+    const upd = sqlite.prepare(`UPDATE articles SET html = @html, textContent = @textContent,
+      excerpt = @excerpt, wordCount = @wordCount, readParagraph = @readParagraph,
+      ttsParagraph = @ttsParagraph, updatedAt = @now WHERE rowid = @rid`);
+    const hls = sqlite.prepare('SELECT id, paragraphIndex FROM highlights WHERE articleId = ? AND paragraphIndex IS NOT NULL');
+    const updHl = sqlite.prepare('UPDATE highlights SET paragraphIndex = ? WHERE id = ?');
+    const un = (s) => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+    const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const remap = (map, i) => (Number.isInteger(i) && i >= 0 ? map[Math.min(i, map.length - 1)] : i);
+    const now = Date.now();
+    let fixed = 0;
+    sqlite.transaction(() => {
+      for (const rid of rids) {
+        const a = get.get(rid);
+        if (!a || !a.html) continue;
+        // only the plain run of <p>s pdfToArticle writes
+        const html = String(a.html);
+        if (html.replace(/<p>[^<]*<\/p>/g, '').trim()) continue;
+        const paras = [...html.matchAll(/<p>([^<]*)<\/p>/g)].map((m) => un(m[1]));
+        const { paras: clean, map } = cleanPdfParagraphs(paras);
+        if (!clean.length || clean.length === paras.length && clean.every((p, i) => p === paras[i])) continue;
+        const textContent = clean.join(' ');
+        upd.run({
+          rid, now, textContent,
+          html: clean.map((p) => `<p>${esc(p)}</p>`).join('\n'),
+          excerpt: textContent.replace(/\s+/g, ' ').trim().slice(0, 300),
+          wordCount: countWords(textContent),
+          readParagraph: remap(map, a.readParagraph),
+          ttsParagraph: remap(map, a.ttsParagraph),
+        });
+        for (const h of hls.all(a.id)) updHl.run(remap(map, h.paragraphIndex), h.id);
+        fixed++;
+      }
+    })();
+    sqlite.pragma('user_version = 8');
+    if (fixed) console.log(`pdfs: took page stamps and running heads out of ${fixed} article(s)`);
+  }
+
   migrateLegacyJson(sqlite, dataDir);
 
   const S = {}; // prepared statements
@@ -1840,6 +1887,16 @@ function open(dataDir) {
     setHighlightLocation: (id, userId, location) =>
       prep('hsl', 'UPDATE highlights SET location = @location WHERE id = @id AND userId = @userId')
         .run({ id, userId, location: location || null }),
+    /** Books that hold highlights from outside the app (Kindle imports and
+     *  photographed pages), for the phone's "add to which book" picker. Reads
+     *  only the early columns. */
+    highlightBooks: (userId) => prep('hbk', `SELECT a.id, a.title, a.byline, a.source,
+        (SELECT COUNT(*) FROM highlights h WHERE h.articleId = a.id) AS highlights
+      FROM articles a WHERE a.userId = ? AND a.source IN ('kindle', 'photo')
+      ORDER BY a.savedAt DESC`).all(userId),
+    // Re-anchor a highlight after its article's paragraphs were rebuilt.
+    setHighlightParagraph: (id, paragraphIndex) =>
+      prep('hsp', 'UPDATE highlights SET paragraphIndex = ? WHERE id = ?').run(paragraphIndex, id),
     deleteHighlight: (id, userId) =>
       prep('hd', 'DELETE FROM highlights WHERE id = ? AND userId = ?').run(id, userId),
     deleteHighlightsForArticle: (articleId, userId) =>

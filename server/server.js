@@ -32,6 +32,7 @@ const topics = require('./topics');
 const { extractReadable } = require('./extract');
 const pdf = require('./pdf');
 const epub = require('./epub');
+const photo = require('./photo');
 const transcribe = require('./transcribe');
 const feeds = require('./feeds');
 const tts = require('./tts');
@@ -591,6 +592,30 @@ function ogImage(pageHtml, baseUrl) {
     || pageHtml.match(/<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["'](?:og:image(?::url)?|twitter:image)["']/i);
   if (!m) return null;
   try { return new URL(m[1].trim(), baseUrl).href.slice(0, 2000); } catch { return null; }
+}
+
+/**
+ * A PDF re-imported over its earlier article may be paragraphed differently
+ * (the splitter now honours first-line indents). Move the reading/listening
+ * positions and highlight anchors from [old] to the same text in [newHtml].
+ */
+function keepPdfPlace(old, newHtml, now) {
+  const parasOf = (html) => [...String(html || '').matchAll(/<p>([\s\S]*?)<\/p>/g)]
+    .map((m) => m[1].replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&'));
+  const before = parasOf(old.html);
+  const after = parasOf(newHtml);
+  if (!before.length || !after.length) return;
+  if (before.length === after.length && before.every((p, i) => p === after[i])) return;
+  const r = pdf.reanchor(before, after);
+  store.patchArticle(old.id, {
+    readParagraph: r.para(old.readParagraph || 0),
+    ttsParagraph: r.para(old.ttsParagraph || 0),
+    updatedAt: now,
+  });
+  for (const h of store.highlightsForArticle(old.id)) {
+    const p = r.text(h.text, h.paragraphIndex);
+    if (Number.isInteger(p) && p !== h.paragraphIndex) store.setHighlightParagraph(h.id, p);
+  }
 }
 
 /**
@@ -2178,6 +2203,7 @@ const server = http.createServer(async (req, res) => {
       });
       if (a) {
         store.updateArticleContent(a.id, fields);
+        if (kind === 'pdf') keepPdfPlace(a, fields.html, now);
       } else {
         a = {
           id: newId(), userId: user.id, url: artUrl,
@@ -2249,6 +2275,21 @@ const server = http.createServer(async (req, res) => {
         for (const p of h.after) { parts2.push(`<p>${escapeText(p)}</p>`); paraTexts.push(p); paraCount++; }
         sections.push(parts2.join('\n'));
       }
+      // Highlights photographed into this book (POST /api/highlight-books/
+      // highlights) aren't in the Kindle scrape. Keep their sections at the
+      // end, and re-point them at their new paragraph.
+      const photoMoves = [];
+      const existing = store.articleByUrl(user.id, artUrl);
+      if (existing) {
+        for (const h of store.highlightsForArticle(existing.id)) {
+          if (!(h.clientId || '').startsWith('photo-')) continue;
+          const parts2 = [];
+          if (h.location) parts2.push(`<h2>Page ${escapeText(h.location)}</h2>`);
+          parts2.push(`<p>${escapeText(h.text)}</p>`); paraTexts.push(h.text);
+          photoMoves.push({ id: h.id, paragraphIndex: paraCount }); paraCount++;
+          sections.push(parts2.join('\n'));
+        }
+      }
       const textContent = paraTexts.join(' ');
       const now = Date.now();
       const fields = {
@@ -2263,6 +2304,7 @@ const server = http.createServer(async (req, res) => {
         // Re-scrape: the new payload is the fuller snapshot — rebuild the body,
         // and purge any previously imported runaway highlights.
         store.updateArticleContent(a.id, fields);
+        for (const m of photoMoves) store.setHighlightParagraph(m.id, m.paragraphIndex);
         for (const h of store.highlightsForArticle(a.id)) {
           if (h.clientId && h.clientId.startsWith('kindle-') && h.text.length > KINDLE_MAX_HIGHLIGHT_CHARS) {
             store.deleteHighlight(h.id, user.id);
@@ -2315,6 +2357,90 @@ const server = http.createServer(async (req, res) => {
         highlightsAdded: added,
         highlightsRelocated: relocated,
       });
+    }
+
+    // ---- photo highlights: a passage photographed in a printed book.
+    //   POST /api/photo/page    <image bytes>  → {paragraphs, page, marked}
+    //   POST /api/photo/cover   <image bytes>  → {title, author}
+    //   GET  /api/highlight-books              → {books: [{id, title, byline, source, highlights}]}
+    //   POST /api/highlight-books/highlights {text, note?, page?, articleId? | title, byline?}
+    //        → {article, highlight}. Appends the passage to that book's article
+    //          (a Kindle book, or a photo book made here on first use).
+    if (req.method === 'POST' && parts[1] === 'photo' && parts.length === 3
+        && (parts[2] === 'page' || parts[2] === 'cover')) {
+      let buf;
+      try {
+        buf = await readBodyBuffer(req, 8 * 1024 * 1024);
+      } catch {
+        return json(res, 413, { error: 'image is too large' });
+      }
+      try {
+        const r = parts[2] === 'page' ? await photo.readPage(buf) : await photo.readCover(buf);
+        return json(res, 200, r);
+      } catch (e) {
+        console.error(`photo ${parts[2]}: ${e.message}`);
+        return json(res, e.status || 502, { error: e.status ? e.message : 'the photo could not be read' });
+      }
+    }
+    if (parts[1] === 'highlight-books' && parts.length === 2 && req.method === 'GET') {
+      return json(res, 200, { books: store.highlightBooks(user.id) });
+    }
+    if (req.method === 'POST' && parts[1] === 'highlight-books' && parts.length === 3 && parts[2] === 'highlights') {
+      const b = parseBody(await readBody(req), req.headers['content-type']);
+      const text = sanitizeString(b.text, 20000);
+      if (!text || !text.trim()) return json(res, 400, { error: 'text is required' });
+      const note = sanitizeString(b.note, 20000) || null;
+      const page = sanitizeString(b.page, 40) || null;
+      let a = null;
+      if (b.articleId) {
+        a = store.getArticle(String(b.articleId), user.id);
+        if (!a || !['kindle', 'photo'].includes(a.source)) return json(res, 404, { error: 'book not found' });
+      } else {
+        const title = sanitizeString(b.title, 300);
+        if (!title || !title.trim()) return json(res, 400, { error: 'articleId or title is required' });
+        const byline = sanitizeString(b.byline, 200) || null;
+        // The same book typed twice, or a Kindle book named by hand: reuse it.
+        const want = title.trim().toLowerCase();
+        const match = store.highlightBooks(user.id).find((k) => String(k.title).trim().toLowerCase() === want);
+        if (match) a = store.getArticle(match.id, user.id);
+        if (!a) {
+          const now = Date.now();
+          a = {
+            id: newId(), userId: user.id,
+            url: 'book:' + crypto.createHash('sha256').update(`${want}|${(byline || '').toLowerCase()}`).digest('hex').slice(0, 24),
+            // Archived like Kindle books: a record of something read, not a
+            // queue item. The highlights pages ignore archived state.
+            savedAt: now, archived: true, favorite: false, readParagraph: 0,
+            source: 'photo',
+            title: title.trim(), byline, siteName: 'Book', excerpt: '', html: '', textContent: '', updatedAt: now,
+          };
+          store.insertArticle(a);
+          a = store.getArticle(a.id, user.id);
+        }
+      }
+      const clientId = 'photo-' + crypto.createHash('sha256').update(`${a.id}|${text}`).digest('hex').slice(0, 24);
+      const dup = store.highlightByClientId(user.id, clientId);
+      if (dup) return json(res, 200, { article: pubArticle(a), highlight: dup });
+      // Kindle-style body: sections split by <hr>, one <p> per passage, and a
+      // highlight's paragraphIndex counts <p>s only (headings don't count).
+      const oldHtml = String(a.html || '');
+      const paragraphIndex = (oldHtml.match(/<p[\s>]/g) || []).length;
+      const section = (page ? `<h2>Page ${escapeText(page)}</h2>\n` : '') + `<p>${escapeText(text)}</p>`;
+      const now = Date.now();
+      store.updateArticleContent(a.id, {
+        title: a.title, byline: a.byline, siteName: a.siteName,
+        excerpt: a.excerpt || sanitizeString(text.replace(/\s+/g, ' ').trim(), 300),
+        html: oldHtml.trim() ? `${oldHtml}\n<hr>\n${section}` : section,
+        textContent: `${a.textContent || ''} ${text}`.trim().slice(0, 500000),
+        updatedAt: now,
+      });
+      const h = {
+        id: newId(), userId: user.id, clientId, articleId: a.id,
+        text, note, paragraphIndex, location: page, createdAt: now,
+      };
+      store.insertHighlight(h);
+      console.log(`highlight saved [photo] into "${a.title}"`);
+      return json(res, 201, { article: pubArticle(store.getArticle(a.id, user.id)), highlight: h });
     }
 
     // ---- saved views (named filter sets shown as tabs in the clients)

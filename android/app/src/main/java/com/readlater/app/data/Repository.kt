@@ -730,6 +730,44 @@ class Repository(
         }
     }
 
+    // ---- photo highlights: a passage photographed in a printed book
+
+    suspend fun readPhotoPage(jpeg: ByteArray): Result<ApiClient.PhotoPage> =
+        withContext(Dispatchers.IO) { runCatching { api.readPhotoPage(jpeg) } }
+
+    suspend fun readPhotoCover(jpeg: ByteArray): Result<Pair<String, String>> =
+        withContext(Dispatchers.IO) { runCatching { api.readPhotoCover(jpeg) } }
+
+    suspend fun highlightBooks(): Result<List<ApiClient.HighlightBook>> =
+        withContext(Dispatchers.IO) { runCatching { api.highlightBooks() } }
+
+    /** Files the passage on the server, then brings the book's article down
+     *  (it may be new, and its body grew) and stores the highlight locally,
+     *  already synced. Returns the book's article id. */
+    suspend fun addPhotoHighlight(
+        text: String, note: String?, page: String?,
+        articleId: String?, title: String?, byline: String?,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val (remote, clientId) = api.addPhotoHighlight(text, note, page, articleId, title, byline)
+            settings.lastPhotoBookId = remote.articleId
+            syncNow()
+            highlightDao.upsert(
+                HighlightEntity(
+                    clientId = clientId.ifBlank { UUID.randomUUID().toString() },
+                    serverId = remote.id,
+                    articleId = remote.articleId,
+                    text = remote.text,
+                    note = remote.note,
+                    paragraphIndex = remote.paragraphIndex,
+                    createdAt = remote.createdAt,
+                    synced = true
+                )
+            )
+            remote.articleId
+        }
+    }
+
     fun deleteHighlight(clientId: String, serverId: String?) {
         bgScope.launch {
             highlightDao.deleteByClientId(clientId)

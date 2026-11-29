@@ -119,6 +119,13 @@ class MainActivity : ComponentActivity() {
                     composable("highlights") {
                         HighlightsScreen(
                             onBack = { navController.popBackStack() },
+                            onOpenArticle = { id -> navController.navigate("reader/$id") },
+                            onPhotoHighlight = { navController.navigate("photo-highlight") }
+                        )
+                    }
+                    composable("photo-highlight") {
+                        com.readlater.app.ui.PhotoHighlightScreen(
+                            onBack = { navController.popBackStack() },
                             onOpenArticle = { id -> navController.navigate("reader/$id") }
                         )
                     }
