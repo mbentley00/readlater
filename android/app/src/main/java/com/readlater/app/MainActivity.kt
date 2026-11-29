@@ -82,7 +82,8 @@ class MainActivity : ComponentActivity() {
                             onOpenArticle = { id -> navController.navigate("reader/$id") },
                             onOpenHighlights = { navController.navigate("highlights") },
                             onOpenSettings = { navController.navigate("settings") },
-                            onOpenBook = { id -> navController.navigate("book/$id") }
+                            onOpenBook = { id -> navController.navigate("book/$id") },
+                            onPhotoHighlight = { navController.navigate("photo-highlight") }
                         )
                     }
                     composable("book/{bookId}") { entry ->

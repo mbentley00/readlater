@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Archive
+import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
@@ -152,7 +153,8 @@ fun ArticleListScreen(
     onOpenArticle: (String) -> Unit,
     onOpenHighlights: () -> Unit,
     onOpenSettings: () -> Unit,
-    onOpenBook: (String) -> Unit = {}
+    onOpenBook: (String) -> Unit = {},
+    onPhotoHighlight: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val app = context.applicationContext as ReadLaterApp
@@ -679,6 +681,11 @@ fun ArticleListScreen(
                     if (!podcastApp && !searchActive) {
                         IconButton(onClick = { sleepOpen = true }) {
                             Icon(Icons.Filled.Bedtime, contentDescription = "Sleep mode")
+                        }
+                    }
+                    if (!podcastApp && !searchActive) {
+                        IconButton(onClick = onPhotoHighlight) {
+                            Icon(Icons.Filled.CameraAlt, contentDescription = "Highlight from a photo")
                         }
                     }
                     if (!podcastApp) {

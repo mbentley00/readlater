@@ -5,7 +5,21 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.material.icons.automirrored.filled.RotateRight
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -120,17 +134,12 @@ fun PhotoHighlightScreen(
 
     /** What to do with the next photo the camera returns. */
     var shooting by remember { mutableStateOf("page") }
-    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
-        if (!ok) return@rememberLauncherForActivityResult
-        val kind = shooting
+    /** The photo being cropped, upright and scaled down; null when not cropping. */
+    var cropping by remember { mutableStateOf<Bitmap?>(null) }
+
+    fun send(kind: String, jpeg: ByteArray) {
         scope.launch {
             busy = if (kind == "page") "Reading the page…" else "Reading the cover…"
-            val jpeg = withContext(Dispatchers.Default) { runCatching { shrinkPhoto(photoFile) }.getOrNull() }
-            if (jpeg == null) {
-                busy = null
-                snackbar.showSnackbar("Couldn't open the photo")
-                return@launch
-            }
             if (kind == "page") {
                 repo.readPhotoPage(jpeg)
                     .onSuccess { p ->
@@ -156,6 +165,14 @@ fun PhotoHighlightScreen(
             busy = null
         }
     }
+
+    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
+        if (!ok) return@rememberLauncherForActivityResult
+        scope.launch {
+            val bmp = withContext(Dispatchers.Default) { runCatching { loadUpright(photoFile) }.getOrNull() }
+            if (bmp == null) snackbar.showSnackbar("Couldn't open the photo") else cropping = bmp
+        }
+    }
     fun shoot(kind: String) {
         shooting = kind
         runCatching { camera.launch(photoUri) }
@@ -169,6 +186,26 @@ fun PhotoHighlightScreen(
     val book = books.firstOrNull { it.id == bookId }
     val canSave = busy == null && passage.isNotBlank() &&
         (book != null || newTitle.isNotBlank())
+
+    cropping?.let { bmp ->
+        BackHandler { cropping = null }
+        CropPhoto(
+            bitmap = bmp,
+            title = if (shooting == "page") "Crop to the passage" else "Crop to the cover",
+            onRotate = { cropping = rotate90(bmp) },
+            onRetake = { cropping = null; shoot(shooting) },
+            onCancel = { cropping = null },
+            onDone = { rect ->
+                val kind = shooting
+                cropping = null
+                scope.launch {
+                    val jpeg = withContext(Dispatchers.Default) { cropToJpeg(bmp, rect) }
+                    send(kind, jpeg)
+                }
+            }
+        )
+        return
+    }
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
@@ -353,9 +390,155 @@ fun PhotoHighlightScreen(
     }
 }
 
-/** The camera's full-size JPEG, upright and scaled to at most 2000px on its
- *  long side: plenty for reading print, and well under the server's 5 MB. */
-private fun shrinkPhoto(file: File): ByteArray {
+// ---- cropping -------------------------------------------------------------
+
+/** A crop as fractions (0..1) of the bitmap's width and height. */
+private data class CropRect(val l: Float, val t: Float, val r: Float, val b: Float)
+
+private enum class Grab { TL, TR, BL, BR, L, T, R, B, MOVE }
+
+/**
+ * Full-screen crop: the photo fitted to the screen with a box over it. Drag a
+ * corner or edge to resize, drag inside to move. Only the boxed part is sent,
+ * so the server reads just the passage (or just the cover).
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun CropPhoto(
+    bitmap: Bitmap,
+    title: String,
+    onRotate: () -> Unit,
+    onRetake: () -> Unit,
+    onCancel: () -> Unit,
+    onDone: (CropRect) -> Unit,
+) {
+    var rect by remember(bitmap) { mutableStateOf(CropRect(0.04f, 0.04f, 0.96f, 0.96f)) }
+    val image = remember(bitmap) { bitmap.asImageBitmap() }
+    val density = LocalDensity.current
+    val touch = with(density) { 28.dp.toPx() }
+    val minFrac = 0.08f
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text(title) },
+                navigationIcon = {
+                    IconButton(onClick = onCancel) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Cancel")
+                    }
+                },
+                actions = {
+                    IconButton(onClick = onRotate) {
+                        Icon(Icons.AutoMirrored.Filled.RotateRight, contentDescription = "Rotate")
+                    }
+                }
+            )
+        },
+        bottomBar = {
+            Row(
+                Modifier.fillMaxWidth().padding(16.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End)
+            ) {
+                OutlinedButton(onClick = onRetake) { Text("Retake") }
+                OutlinedButton(onClick = { rect = CropRect(0f, 0f, 1f, 1f) }) { Text("Whole photo") }
+                Button(onClick = { onDone(rect) }) { Text("Use photo") }
+            }
+        }
+    ) { padding ->
+        BoxWithConstraints(
+            Modifier.fillMaxSize().padding(padding).padding(16.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            // The photo's size on screen, fitted inside the available space.
+            val scale = minOf(constraints.maxWidth.toFloat() / bitmap.width, constraints.maxHeight.toFloat() / bitmap.height)
+            val w = bitmap.width * scale
+            val h = bitmap.height * scale
+            Box(
+                Modifier
+                    .size(with(density) { w.toDp() }, with(density) { h.toDp() })
+                    .pointerInput(bitmap, w, h) {
+                        var grab: Grab? = null
+                        detectDragGestures(
+                            onDragStart = { p ->
+                                val r = rect
+                                val x0 = r.l * w; val x1 = r.r * w; val y0 = r.t * h; val y1 = r.b * h
+                                val nearL = kotlin.math.abs(p.x - x0) < touch
+                                val nearR = kotlin.math.abs(p.x - x1) < touch
+                                val nearT = kotlin.math.abs(p.y - y0) < touch
+                                val nearB = kotlin.math.abs(p.y - y1) < touch
+                                val inX = p.x in (x0 - touch)..(x1 + touch)
+                                val inY = p.y in (y0 - touch)..(y1 + touch)
+                                grab = when {
+                                    nearL && nearT -> Grab.TL
+                                    nearR && nearT -> Grab.TR
+                                    nearL && nearB -> Grab.BL
+                                    nearR && nearB -> Grab.BR
+                                    nearL && inY -> Grab.L
+                                    nearR && inY -> Grab.R
+                                    nearT && inX -> Grab.T
+                                    nearB && inX -> Grab.B
+                                    p.x in x0..x1 && p.y in y0..y1 -> Grab.MOVE
+                                    else -> null
+                                }
+                            },
+                            onDragEnd = { grab = null },
+                            onDragCancel = { grab = null },
+                            onDrag = { change, d ->
+                                val g = grab ?: return@detectDragGestures
+                                change.consume()
+                                val dx = d.x / w
+                                val dy = d.y / h
+                                var l = rect.l; var t = rect.t; var r = rect.r; var b = rect.b
+                                if (g == Grab.MOVE) {
+                                    val mx = dx.coerceIn(-l, 1f - r)
+                                    val my = dy.coerceIn(-t, 1f - b)
+                                    l += mx; r += mx; t += my; b += my
+                                } else {
+                                    if (g == Grab.TL || g == Grab.BL || g == Grab.L) l = (l + dx).coerceIn(0f, r - minFrac)
+                                    if (g == Grab.TR || g == Grab.BR || g == Grab.R) r = (r + dx).coerceIn(l + minFrac, 1f)
+                                    if (g == Grab.TL || g == Grab.TR || g == Grab.T) t = (t + dy).coerceIn(0f, b - minFrac)
+                                    if (g == Grab.BL || g == Grab.BR || g == Grab.B) b = (b + dy).coerceIn(t + minFrac, 1f)
+                                }
+                                rect = CropRect(l, t, r, b)
+                            }
+                        )
+                    }
+            ) {
+                Image(
+                    bitmap = image,
+                    contentDescription = "Photo to crop",
+                    contentScale = ContentScale.FillBounds,
+                    modifier = Modifier.fillMaxSize()
+                )
+                val accent = MaterialTheme.colorScheme.primary
+                Canvas(Modifier.fillMaxSize()) {
+                    val x0 = rect.l * size.width; val x1 = rect.r * size.width
+                    val y0 = rect.t * size.height; val y1 = rect.b * size.height
+                    val shade = Color.Black.copy(alpha = 0.55f)
+                    // dim everything outside the box
+                    drawRect(shade, Offset(0f, 0f), Size(size.width, y0))
+                    drawRect(shade, Offset(0f, y1), Size(size.width, size.height - y1))
+                    drawRect(shade, Offset(0f, y0), Size(x0, y1 - y0))
+                    drawRect(shade, Offset(x1, y0), Size(size.width - x1, y1 - y0))
+                    drawRect(Color.White, Offset(x0, y0), Size(x1 - x0, y1 - y0), style = Stroke(2.dp.toPx()))
+                    // corner handles
+                    val hl = 18.dp.toPx()
+                    val sw = 4.dp.toPx()
+                    for ((cx, sx) in listOf(x0 to 1f, x1 to -1f)) {
+                        for ((cy, sy) in listOf(y0 to 1f, y1 to -1f)) {
+                            drawLine(accent, Offset(cx, cy), Offset(cx + sx * hl, cy), sw)
+                            drawLine(accent, Offset(cx, cy), Offset(cx, cy + sy * hl), sw)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** The camera's photo, upright (per its EXIF orientation) and at most 2000px
+ *  on its long side: plenty for reading print, well under the server's 5 MB. */
+private fun loadUpright(file: File): Bitmap {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(file.path, bounds)
     val longSide = maxOf(bounds.outWidth, bounds.outHeight)
@@ -373,11 +556,23 @@ private fun shrinkPhoto(file: File): ByteArray {
         else -> 0f
     }
     val scale = minOf(1f, 2000f / maxOf(raw.width, raw.height))
+    if (scale >= 1f && rotation == 0f) return raw
     val m = Matrix().apply { postScale(scale, scale); postRotate(rotation) }
-    val bmp = if (scale < 1f || rotation != 0f) Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true) else raw
+    return Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true).also { if (it !== raw) raw.recycle() }
+}
+
+private fun rotate90(bmp: Bitmap): Bitmap =
+    Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, Matrix().apply { postRotate(90f) }, true)
+
+/** The [rect] part of [bmp] as a JPEG. */
+private fun cropToJpeg(bmp: Bitmap, rect: CropRect): ByteArray {
+    val x = (rect.l * bmp.width).toInt().coerceIn(0, bmp.width - 1)
+    val y = (rect.t * bmp.height).toInt().coerceIn(0, bmp.height - 1)
+    val w = ((rect.r - rect.l) * bmp.width).toInt().coerceIn(1, bmp.width - x)
+    val h = ((rect.b - rect.t) * bmp.height).toInt().coerceIn(1, bmp.height - y)
+    val part = if (x == 0 && y == 0 && w == bmp.width && h == bmp.height) bmp else Bitmap.createBitmap(bmp, x, y, w, h)
     val out = ByteArrayOutputStream()
-    bmp.compress(Bitmap.CompressFormat.JPEG, 85, out)
-    if (bmp !== raw) bmp.recycle()
-    raw.recycle()
+    part.compress(Bitmap.CompressFormat.JPEG, 88, out)
     return out.toByteArray()
 }
+
