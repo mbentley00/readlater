@@ -164,10 +164,25 @@ function startMockAnthropic(port) {
       if (body.includes('"type":"image"')) {
         text = body.includes('cover, spine, title page')
           ? JSON.stringify({ title: 'The Photographed Book', author: 'A. Writer' })
-          : JSON.stringify({
-            paragraphs: ['The first paragraph on the page.', 'A passage the reader underlined in pencil.'],
-            page: '42', marked: 'A passage the reader underlined in pencil.',
-          });
+          // an image of 0x01 bytes stands for an unmarked crop with paragraphs
+          // cut off at its top and bottom edges
+          : body.includes('AQEBAQEB')
+            ? JSON.stringify({
+              paragraphs: [
+                { text: 'continued from the line above the crop.', complete: false },
+                { text: 'A whole paragraph inside the crop.', complete: true },
+                { text: 'Another whole one.', complete: true },
+                { text: 'And one that runs past the bottom', complete: false },
+              ],
+              page: '43', marked: '',
+            })
+            : JSON.stringify({
+              paragraphs: [
+                { text: 'The first paragraph on the page.', complete: true },
+                { text: 'A passage the reader underlined in pencil.', complete: true },
+              ],
+              page: '42', marked: 'A passage the reader underlined in pencil.',
+            });
       }
       res.end(JSON.stringify({
         id: 'msg_mock', type: 'message', role: 'assistant', model: 'claude-haiku-4-5',
@@ -1217,6 +1232,13 @@ async function main() {
     r = await postImage('/api/highlight-books/photo?title=' + encodeURIComponent('Another Photo Book'), jpeg);
     assert.strictEqual(r.status, 201, 'one-call photo makes a new book by title');
     assert.strictEqual(r.body.article.title, 'Another Photo Book');
+    // nothing marked: the paragraphs wholly inside the crop, not the cut-off ones
+    const unmarked = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(64, 1)]);
+    r = await postImage(`/api/highlight-books/photo?articleId=${photoBookId}`, unmarked);
+    assert.strictEqual(r.status, 201);
+    assert.strictEqual(r.body.highlight.text, 'A whole paragraph inside the crop.\n\nAnother whole one.',
+      'unmarked crop keeps only its complete paragraphs');
+    assert.strictEqual(r.body.marked, false);
     console.log('  Photo highlights ✔');
     r = await api('POST', '/api/import/kindle', { title: '', highlights: [] });
     assert.strictEqual(r.status, 400, 'kindle import requires a title');

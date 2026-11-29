@@ -2431,7 +2431,7 @@ const server = http.createServer(async (req, res) => {
     //        → {article, highlight}. Appends the passage to that book's article
     //          (a Kindle book, or a photo book made here on first use).
     //   POST /api/highlight-books/photo?articleId=… | ?title=…&byline=…  <image bytes>
-    //        → the same, after reading the image (marked passage, else all its text).
+    //        → the same, after reading the image (marked passage, else its complete paragraphs).
     if (req.method === 'POST' && parts[1] === 'photo' && parts.length === 3
         && (parts[2] === 'page' || parts[2] === 'cover')) {
       let buf;
@@ -2457,8 +2457,8 @@ const server = http.createServer(async (req, res) => {
       return json(res, r.status, r.body);
     }
     // One call from the phone's background queue: read the cropped image and
-    // file what it says. The passage is whatever the reader marked, else all
-    // the text in the crop (the crop is the selection). Book fields in the
+    // file what it says. The passage is whatever the reader marked, else the
+    // paragraphs wholly inside the crop (the crop is the selection). Book fields in the
     // query string, image bytes as the body.
     if (req.method === 'POST' && parts[1] === 'highlight-books' && parts.length === 3 && parts[2] === 'photo') {
       let buf;
@@ -2474,7 +2474,10 @@ const server = http.createServer(async (req, res) => {
         console.error(`photo highlight: ${e.message}`);
         return json(res, e.status || 502, { error: e.status ? e.message : 'the photo could not be read' });
       }
-      const text = read.marked || read.paragraphs.join('\n\n');
+      // The passage: what the reader marked; else the paragraphs wholly inside
+      // the crop (not ones cut off at its edges); else all the text in it.
+      const whole = read.paragraphs.filter((_, i) => read.complete[i]);
+      const text = read.marked || (whole.length ? whole : read.paragraphs).join('\n\n');
       if (!text.trim()) return json(res, 422, { error: 'no text found in the photo' });
       const q = url.searchParams;
       const r = filePhotoHighlight(user.id, {

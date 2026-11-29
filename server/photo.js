@@ -34,7 +34,8 @@ function mediaTypeOf(buf) {
 
 const PAGE_PROMPT = `This image shows text someone wants to keep a passage from. It may be a photo of a printed page (or two facing pages, possibly at an angle or curved), a screenshot of an e-reader, a web article, a document or a social post, or a photo of a screen.
 Transcribe the reading text exactly, word for word, in reading order.
-- One entry in "paragraphs" per paragraph of the text. Join lines within a paragraph, and rejoin words hyphenated across a line break. Follow columns in order.
+- One entry in "paragraphs" per paragraph of the text, as {"text", "complete"}. Join lines within a paragraph, and rejoin words hyphenated across a line break. Follow columns in order.
+- "complete" is false when the paragraph is cut off by the edge of the image — it starts above the top edge (the first visible line continues a sentence from before) or runs on past the bottom edge (the last visible line stops mid-sentence or mid-paragraph) — and true when the whole paragraph is in view. Still transcribe the visible part of a cut-off paragraph.
 - Leave out everything that isn't the text itself: running heads, page numbers, phone status bars, app toolbars and buttons, reading-progress lines, menus, ads, like/share counts, and text from neighbouring pages that is only partly in frame.
 - Headings go in as their own short paragraphs. Footnotes and captions go in as their own paragraphs, after the body text.
 - "page": where this is in its source, as shown: a printed page number ("123", "123–124"), an e-reader location or page ("Location 1234", "Page 12 of 300"); empty string if none is shown.
@@ -44,7 +45,15 @@ Do not correct, summarise, or add anything.`;
 const PAGE_SCHEMA = {
   type: 'object',
   properties: {
-    paragraphs: { type: 'array', items: { type: 'string' } },
+    paragraphs: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: { text: { type: 'string' }, complete: { type: 'boolean' } },
+        required: ['text', 'complete'],
+        additionalProperties: false,
+      },
+    },
     page: { type: 'string' },
     marked: { type: 'string' },
   },
@@ -99,11 +108,18 @@ async function ask(buf, prompt, schema) {
 
 const clean = (s, max) => String(s || '').replace(/\s+/g, ' ').trim().slice(0, max);
 
-/** {paragraphs: string[], page: string, marked: string} for a photo of a page. */
+/** {paragraphs: string[], complete: boolean[], page, marked} for a photo of a
+ *  page; complete[i] is false for a paragraph cut off by the image's edge. */
 async function readPage(buf) {
   const r = await ask(buf, PAGE_PROMPT, PAGE_SCHEMA);
   return {
-    paragraphs: (Array.isArray(r.paragraphs) ? r.paragraphs : []).map((p) => clean(p, 20000)).filter(Boolean),
+    ...(() => {
+      const ps = (Array.isArray(r.paragraphs) ? r.paragraphs : [])
+        .map((p) => (typeof p === 'string' ? { text: p, complete: true } : p || {}))
+        .map((p) => ({ text: clean(p.text, 20000), complete: p.complete !== false }))
+        .filter((p) => p.text);
+      return { paragraphs: ps.map((p) => p.text), complete: ps.map((p) => p.complete) };
+    })(),
     page: clean(r.page, 40),
     marked: clean(r.marked, 20000),
   };

@@ -90,7 +90,7 @@ private const val NEW_BOOK = ""
  * Add highlights from images of text: photograph a page (or choose a
  * screenshot), crop to the passage, and go straight on to the next one. Each
  * photo is read and filed in the background (Repository.queuePhotoHighlight):
- * the passage is what the reader marked, else everything in the crop.
+ * the passage is what the reader marked, else the paragraphs wholly inside the crop.
  * The book defaults to the last one used.
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -308,7 +308,7 @@ fun PhotoHighlightScreen(
                         }
                     }
                     Text(
-                        if (ready) "Crop to the passage — it's read and saved in the background, so you can go straight on to the next."
+                        if (ready) "Crop around the passage: the paragraphs wholly inside the crop (or any you've marked) are saved in the background, so you can go straight on to the next."
                         else "Choose or name the book first.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
