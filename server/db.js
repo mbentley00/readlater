@@ -1888,11 +1888,15 @@ function open(dataDir) {
       prep('hsl', 'UPDATE highlights SET location = @location WHERE id = @id AND userId = @userId')
         .run({ id, userId, location: location || null }),
     /** Books that hold highlights from outside the app (Kindle imports and
-     *  photographed pages), for the phone's "add to which book" picker. Reads
-     *  only the early columns. */
+     *  photographed pages), for the phone's "add to which book" picker.
+     *  INDEXED BY matters: left alone the planner walks articles_user_saved
+     *  for the ORDER BY and reads `source` (a column past the html blobs) on
+     *  every article — 20+ s on production. The source index finds the few
+     *  dozen books directly; sorting them is free. */
     highlightBooks: (userId) => prep('hbk', `SELECT a.id, a.title, a.byline, a.source,
         (SELECT COUNT(*) FROM highlights h WHERE h.articleId = a.id) AS highlights
-      FROM articles a WHERE a.userId = ? AND a.source IN ('kindle', 'photo')
+      FROM articles a INDEXED BY articles_user_source
+      WHERE a.userId = ? AND a.source IN ('kindle', 'photo')
       ORDER BY a.savedAt DESC`).all(userId),
     // Re-anchor a highlight after its article's paragraphs were rebuilt.
     setHighlightParagraph: (id, paragraphIndex) =>

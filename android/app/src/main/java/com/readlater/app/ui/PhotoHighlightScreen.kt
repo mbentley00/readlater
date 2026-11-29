@@ -124,12 +124,21 @@ fun PhotoHighlightScreen(
     var pickerOpen by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(Unit) {
-        repo.highlightBooks().onSuccess { list ->
-            books = list
-            list.firstOrNull { it.id == bookId }?.let { title = it.title; author = it.byline.orEmpty() }
-                ?: run { bookId = NEW_BOOK }
-        }
+    var loadBooks by remember { mutableStateOf(0) } // bump to reload
+    LaunchedEffect(loadBooks) {
+        repo.highlightBooks()
+            .onSuccess { list ->
+                books = list
+                list.firstOrNull { it.id == bookId }?.let { title = it.title; author = it.byline.orEmpty() }
+                    ?: run { bookId = NEW_BOOK }
+            }
+            .onFailure {
+                val r = snackbar.showSnackbar(
+                    "Couldn't load your books: ${it.message ?: "network error"}",
+                    actionLabel = "Retry", withDismissAction = true
+                )
+                if (r == androidx.compose.material3.SnackbarResult.ActionPerformed) loadBooks++
+            }
     }
     // A saved photo may have just made the book: pick it up by id.
     LaunchedEffect(jobs) {
