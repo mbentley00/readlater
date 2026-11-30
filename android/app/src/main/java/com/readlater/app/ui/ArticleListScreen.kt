@@ -238,13 +238,14 @@ fun ArticleListScreen(
     var viewCounts by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
     LaunchedEffect(views, syncing, books) {
         if (syncing) return@LaunchedEffect // recount once it settles, not mid-write
-        runCatching { repo.articlesForCounting() }.onSuccess { (all, hl) ->
+        runCatching { repo.articlesForCounting() }.onSuccess { (everything, hl) ->
+            val all = if (podcastApp) everything else everything.filter { !it.isPodcast() }
             // A book counts once in the Inbox and Archive, as it is listed there.
             val bookOf = books.flatMap { b -> b.chapters.map { it to b.id } }.toMap()
             fun rowsIn(list: List<ArticleEntity>) =
                 list.count { it.id !in bookOf } + list.mapNotNull { bookOf[it.id] }.toSet().size
             inboxCount = rowsIn(all.filter { !it.archived && !it.problem && !(podcastsTab && it.isPodcast()) })
-            podcastCount = all.count { !it.archived && !it.problem && it.isPodcast() }
+            podcastCount = everything.count { !it.archived && !it.problem && it.isPodcast() }
             archiveCount = rowsIn(all.filter { it.archived })
             problemCount = all.count { it.problem && !it.archived }
             viewCounts = views.associate { v ->
@@ -269,6 +270,9 @@ fun ArticleListScreen(
             searchActive || showArchived || showProblems || !podcastsTab -> unsorted
             else -> unsorted.filter { it.isPodcast() == onPodcasts }
         }
+        // Episodes belong to Hark (or Earmark's own Podcasts tab): keep them out of
+        // every article list here — Inbox, Archive, Problems, views and search.
+        if (!podcastApp && !onPodcasts) filtered = filtered.filter { !it.isPodcast() }
         val q = searchQuery.trim()
         if (searchActive && q.length < 2) {
             filtered = emptyList() // waiting for a query

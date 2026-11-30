@@ -325,7 +325,7 @@ class Repository(
 
     /** The next inbox article to auto-play after finishing/archiving this one. */
     suspend fun nextInboxArticle(current: ArticleEntity): ArticleEntity? =
-        withContext(Dispatchers.IO) { articleDao.nextInboxAfter(current.savedAt, current.id) }
+        withContext(Dispatchers.IO) { articleDao.nextInboxAfter(current.savedAt, current.id, com.readlater.app.BuildConfig.PODCAST_APP) }
 
     /**
      * Ordered article ids of the view the user last opened an article from — the
@@ -338,13 +338,18 @@ class Repository(
     @Volatile
     var playQueue: List<String> = emptyList()
 
-    /** The id after [currentId] in the captured view order, or null if it's last
-     *  or the view isn't captured. Cheap enough for the reader's "next up" line. */
-    fun nextIdInView(currentId: String): String? {
-        bookOf(currentId)?.chapterAfter(currentId)?.let { return it }
+    /** The id [nextAfterInView] will most likely play after [currentId], for the
+     *  reader's "next up" line: the next chapter, else the next in the captured
+     *  view, else — when [currentId] isn't in a captured view (opened from a
+     *  notification, or the app was restarted and the view was lost) — the next
+     *  inbox article, just as the service falls back. Null only at a real end. */
+    suspend fun nextIdInView(currentId: String): String? = withContext(Dispatchers.IO) {
+        bookOf(currentId)?.chapterAfter(currentId)?.let { return@withContext it }
         val q = playQueue
         val i = queueIndexOf(q, currentId)
-        return if (i in 0 until q.lastIndex) q[i + 1] else null
+        if (i >= 0) return@withContext q.getOrNull(i + 1)
+        val current = articleDao.getById(currentId) ?: return@withContext null
+        articleDao.nextInboxAfter(current.savedAt, current.id, com.readlater.app.BuildConfig.PODCAST_APP)?.id
     }
 
     /** Where [id] sits in [q]. A chapter that isn't itself in the queue stands in

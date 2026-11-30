@@ -99,6 +99,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -232,11 +233,13 @@ fun ReaderScreen(
     // While playing through a queue, surface what's next in the view the listener
     // was on (Repository.playQueue), so the footer can say "Next up: …".
     val queuedActive = isTtsThisArticle && ttsState.autoAdvance
-    val nextUpId = remember(articleId, queuedActive) {
-        if (queuedActive) repo.nextIdInView(articleId) else null
+    // "" while it's being worked out, so the footer doesn't flash "end of the list".
+    val nextUpId by produceState<String?>("", articleId, queuedActive) {
+        value = ""
+        value = if (queuedActive) repo.nextIdInView(articleId) else null
     }
     val nextUpArticle by remember(nextUpId) {
-        nextUpId?.let { repo.article(it) } ?: flowOf(null)
+        nextUpId?.takeIf { it.isNotEmpty() }?.let { repo.article(it) } ?: flowOf(null)
     }.collectAsState(initial = null)
 
     val listState = rememberLazyListState()
@@ -905,7 +908,7 @@ fun ReaderScreen(
                 if (queuedActive) {
                     Text(
                         text = nextUpArticle?.title?.let { "Next up: $it" }
-                            ?: "Next up: end of the list",
+                            ?: if (nextUpId == null) "Next up: end of the list" else "Next up: …",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,

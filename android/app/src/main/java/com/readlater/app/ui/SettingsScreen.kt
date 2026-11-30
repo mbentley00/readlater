@@ -425,9 +425,9 @@ fun SettingsScreen(onBack: () -> Unit) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Podcasts tab", style = MaterialTheme.typography.bodyLarge)
                     Text(
-                        "Keeps episodes out of the Inbox, under their own Podcasts tab — " +
-                            "which opens Hark when it's installed. Archive and search " +
-                            "still include them.",
+                        "Shows podcast episodes under their own Podcasts tab — " +
+                            "which opens Hark when it's installed. They're never " +
+                            "mixed into the article lists.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
