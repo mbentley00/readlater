@@ -2324,6 +2324,26 @@ function testYouTube() {
   console.log('  YouTube transcripts (parsing) ✔');
 }
 
+/** Runs as MIT Press's open-access PDFs lay them out: words cut at hyphenation
+ *  points, each continuation starting with a space set flush against the
+ *  previous run. Positions and widths are from the Atari 8-bit book. */
+function testPdfRunJoining() {
+  const { runsToLines } = require('./pdf');
+  const run = (str, x, w, y = 414.1, font = 'f1') =>
+    ({ str, width: w, height: 8, fontName: font, transform: [8, 0, 0, 8, x, y] });
+  const lines = runsToLines([
+    run('77 Mas', 60, 26.51), run(' sa', 86.51, 7.33), run(' chu', 93.84, 14.03),
+    run(' setts Ave', 107.87, 32.34), run(' nue', 140.21, 14.11),
+    run('mitpress', 60, 31.42, 402), run(' .', 91.42, 2.3, 402), run(' mit', 93.71, 13.01, 402),
+    // a real space: its own run, or a visible gap, or a change of font
+    run('The', 60, 13.1, 390), run(' ', 73.1, 0.3, 390), run('Future', 75.4, 25, 390),
+    run('Was', 104, 14, 390), run(' Here', 118, 20, 390, 'f2'),
+  ]);
+  assert.deepStrictEqual(lines.map((l) => l.text),
+    ['77 Massachusetts Avenue', 'mitpress.mit', 'The Future Was Here']);
+  console.log('PDF hyphenation-point runs join into whole words: OK');
+}
+
 function testPdfPageFurniture() {
   const { cleanPdfParagraphs } = require('./pdf');
   const stamp = 'This is a portion of the eBook at doi:10.7551/mitpress/15504.001.0001';
@@ -3017,6 +3037,7 @@ testTranscriptShaping();
 testEmailNormalization();
 testYouTube();
 testRepeatedBlocks();
+testPdfRunJoining();
 testPdfPageFurniture();
 testEconomistEndMark();
 testNewYorkerCartoons();

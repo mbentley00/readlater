@@ -27,23 +27,7 @@ async function pdfToArticle(buf, filename) {
     const content = await page.getTextContent();
 
     // 1. merge runs into lines (same rounded baseline y)
-    const lines = [];
-    let line = null;
-    for (const item of content.items) {
-      const str = (item.str || '').trim();
-      if (!str) continue;
-      const y = Math.round(item.transform[5]);
-      const x = item.transform[4];
-      const end = x + (item.width || 0);
-      if (line && Math.abs(y - line.y) <= 2) {
-        line.text += ' ' + str;
-        line.x = Math.min(line.x, x);
-        line.end = Math.max(line.end, end);
-      } else {
-        line = { y, x, end, text: str, height: item.height || 12 };
-        lines.push(line);
-      }
-    }
+    const lines = runsToLines(content.items);
 
     // The page's body column: the commonest left edge, and the right edge most
     // lines reach. Books set paragraphs with a first-line indent and no extra
@@ -97,6 +81,54 @@ async function pdfToArticle(buf, filename) {
     textContent: clean.join(' '),
     pages: doc.numPages,
   };
+}
+
+/**
+ * pdf.js text items -> lines of {y, x, end, text, height}. Runs on one baseline
+ * are joined with a space only where the page has one. Some publishers' PDFs
+ * (MIT Press's open-access books among them) cut words into runs at every
+ * hyphenation point, and start each continuation with a space glyph set flush
+ * against the previous run: "Mas", " sa", " chu", " setts". Reading those
+ * spaces as word breaks gave "in ter est ing ques tions". A real space is a
+ * run of its own, sits inside a run, or leaves a visible gap; a leading space
+ * on a run that carries straight on, in the same font, is one of these.
+ */
+const SOFT_HYPHEN = new RegExp(String.fromCharCode(0xad), 'g');
+
+function runsToLines(items) {
+  const lines = [];
+  let line = null;
+  let spaceAfter = false;   // the previous run ended in (or was only) whitespace
+  for (const item of items) {
+    const raw = (item.str || '').replace(SOFT_HYPHEN, '');
+    const str = raw.trim();
+    const x = item.transform[4];
+    const end = x + (item.width || 0);
+    if (!str) {
+      if (raw && line && Math.abs(Math.round(item.transform[5]) - line.y) <= 2) {
+        spaceAfter = true;
+        line.last = Math.max(line.last, end);
+      }
+      continue;
+    }
+    const y = Math.round(item.transform[5]);
+    if (line && Math.abs(y - line.y) <= 2) {
+      const size = Math.abs(item.transform[0]) || item.height || line.height || 12;
+      const gap = x - line.last;
+      const flush = Math.abs(gap) < size * 0.05 && item.fontName === line.font;
+      const space = spaceAfter || (!flush && (/^\s/.test(raw) || gap > size * 0.15 || gap < -size));
+      line.text += (space ? ' ' : '') + str;
+      line.x = Math.min(line.x, x);
+      line.end = Math.max(line.end, end);
+      line.last = end;
+    } else {
+      line = { y, x, end, last: end, text: str, height: item.height || 12 };
+      lines.push(line);
+    }
+    line.font = item.fontName;
+    spaceAfter = /\s$/.test(raw);
+  }
+  return lines;
 }
 
 // Per-page stamps that publisher download portals print on every page. MIT
@@ -244,4 +276,4 @@ function reanchor(oldParas, newParas) {
   return { para, text };
 }
 
-module.exports = { pdfToArticle, cleanPdfParagraphs, reanchor };
+module.exports = { pdfToArticle, cleanPdfParagraphs, reanchor, runsToLines };
