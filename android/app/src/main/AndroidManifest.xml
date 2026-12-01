@@ -11,6 +11,10 @@
              and, from Earmark, to open Hark from the Podcasts chip. -->
         <package android:name="com.readlater.app" />
         <package android:name="com.readlater.podcasts" />
+        <!-- The speech recognizer behind the triple-tap voice commands. -->
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
     </queries>
 
     <!-- Lets the two apps hand each other the server sign-in. Signature-level,
@@ -32,6 +36,9 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- Triple-tap voice commands listen while reading aloud in the background. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Keeps the background episode download job (a persisted job) after a reboot. -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
@@ -92,12 +99,22 @@
 
         <service
             android:name=".tts.TtsService"
-            android:exported="false"
-            android:foregroundServiceType="mediaPlayback">
+            android:exported="true"
+            android:foregroundServiceType="mediaPlayback|microphone">
             <intent-filter>
                 <action android:name="android.intent.action.MEDIA_BUTTON" />
             </intent-filter>
+            <!-- A media browser: how Android Auto and the system's "resume
+                 media" cards find the app (exported so they can bind). -->
+            <intent-filter>
+                <action android:name="android.media.browse.MediaBrowserService" />
+            </intent-filter>
         </service>
+
+        <!-- Lists the app in Android Auto as a media app. -->
+        <meta-data
+            android:name="com.google.android.gms.car.application"
+            android:resource="@xml/automotive_app_desc" />
 
         <!-- Hark: syncs and downloads finished episodes on unmetered Wi-Fi. -->
         <service

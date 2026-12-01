@@ -35,23 +35,30 @@ class MainActivity : ComponentActivity() {
     /** An article a notification asked to open, until the nav graph takes it. */
     private val openRequest = MutableStateFlow<String?>(null)
 
-    private val notificationPermissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) {
-            // Result ignored: playback works either way, only the media
-            // notification is affected when the permission is denied.
+    private val permissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+            // Result ignored: playback works either way. Without notifications
+            // only the media notification is missing; without the microphone
+            // the headset triple-tap archives and skips as it used to.
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        if (Build.VERSION.SDK_INT >= 33 &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }
-
         val app = application as ReadLaterApp
+        fun missing(p: String) = ContextCompat.checkSelfPermission(this, p) != PackageManager.PERMISSION_GRANTED
+        val ask = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= 33 && missing(Manifest.permission.POST_NOTIFICATIONS)) {
+            ask += Manifest.permission.POST_NOTIFICATIONS
+        }
+        // Asked once; after that it's the Settings switch that asks again.
+        if (app.settings.voiceCommands && !app.settings.askedMicPermission &&
+            missing(Manifest.permission.RECORD_AUDIO)
+        ) {
+            app.settings.askedMicPermission = true
+            ask += Manifest.permission.RECORD_AUDIO
+        }
+        if (ask.isNotEmpty()) permissionLauncher.launch(ask.toTypedArray())
         if (savedInstanceState == null) takeOpenRequest(intent)
 
         setContent {

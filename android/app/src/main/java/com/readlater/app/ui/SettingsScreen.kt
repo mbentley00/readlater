@@ -398,11 +398,36 @@ fun SettingsScreen(onBack: () -> Unit) {
                 onChange = { podcastRate = it; settings.podcastSpeed = it }
             )
             Text(
-                text = "For episodes shared into the app, which play as themselves. A triple " +
-                    "tap on your earbuds skips ahead a minute in an episode.",
+                text = "For episodes shared into the app, which play as themselves. With voice " +
+                    "commands off, a triple tap on your earbuds skips ahead a minute in an episode.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            var voiceCommands by remember { mutableStateOf(settings.voiceCommands) }
+            val micLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+                androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
+            ) { granted -> if (!granted) scope.launch { snackbarHostState.showSnackbar("Voice commands need the microphone") } }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Voice commands on triple tap", style = MaterialTheme.typography.bodyLarge)
+                    Text(
+                        "Triple-tap your earbuds, wait for the beep, then say \"highlight\", " +
+                            "\"next article\" (archives this one), \"go back\" or \"go forward\" " +
+                            "(a paragraph, or 30 seconds of an episode), \"pause\" or \"play\". " +
+                            "Off: a triple tap archives and skips. Applies from the next time you press play.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(checked = voiceCommands, onCheckedChange = {
+                    voiceCommands = it
+                    settings.voiceCommands = it
+                    if (it && androidx.core.content.ContextCompat.checkSelfPermission(
+                            context, android.Manifest.permission.RECORD_AUDIO
+                        ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+                    ) micLauncher.launch(android.Manifest.permission.RECORD_AUDIO)
+                })
+            }
             var skipAds by remember { mutableStateOf(settings.skipPodcastAds) }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(modifier = Modifier.weight(1f)) {

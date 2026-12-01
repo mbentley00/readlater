@@ -14,24 +14,30 @@ import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.support.v4.media.MediaBrowserCompat
+import android.support.v4.media.MediaDescriptionCompat
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
 import android.view.KeyEvent
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import androidx.media.MediaBrowserServiceCompat
 import androidx.media.session.MediaButtonReceiver
 import com.readlater.app.MainActivity
 import com.readlater.app.R
 import com.readlater.app.ReadLaterApp
 import com.readlater.app.data.Block
 import com.readlater.app.data.HtmlParser
+import com.readlater.app.data.isPodcast
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -60,13 +66,19 @@ data class TtsPlaybackState(
 )
 
 /**
- * Foreground (started, not bound) service that reads an article aloud paragraph
- * by paragraph, keeps a partial wake lock so playback survives the screen turning
- * off, and exposes media controls through a MediaSession-styled notification.
+ * Foreground service that reads an article aloud paragraph by paragraph, keeps
+ * a partial wake lock so playback survives the screen turning off, and exposes
+ * media controls through a MediaSession-styled notification.
+ *
+ * It is also a media browser service, which is what Android Auto (and Android's
+ * own "resume media" cards) look for: without one an app isn't listed in the
+ * car, and isn't offered for resumption when the phone connects. Auto binds to
+ * it; everything else starts it.
  */
-class TtsService : Service() {
+class TtsService : MediaBrowserServiceCompat() {
 
     companion object {
+        const val ACTION_ATTACH = "com.readlater.app.tts.action.ATTACH"
         const val ACTION_PLAY = "com.readlater.app.tts.action.PLAY"
         const val ACTION_PAUSE = "com.readlater.app.tts.action.PAUSE"
         const val ACTION_RESUME = "com.readlater.app.tts.action.RESUME"
@@ -111,7 +123,37 @@ class TtsService : Service() {
         private const val NOTIFICATION_ID = 1001
 
         /** How far a triple headset tap skips ahead in a podcast episode. */
+        /** A paragraph past both of these is "long": a highlight gesture takes
+         *  a few sentences of it rather than the whole thing. */
+        private const val LONG_PARAGRAPH_CHARS = 700
+        private const val LONG_PARAGRAPH_SENTENCES = 5
+        private val SENTENCE = Regex("""[^.!?]+(?:[.!?]+["”’)\]]*|$)\s*""")
+
+        /**
+         * The part of [text] a highlight gesture at character [at] should save:
+         * all of it when it is short or the position is unknown (null);
+         * otherwise the sentence at [at] with two before it (what you just
+         * heard, which is usually what made you tap) and one after.
+         */
+        internal fun sentenceWindow(text: String, at: Int?): String {
+            val sentences = SENTENCE.findAll(text).map { it.range }.toList()
+            if (at == null || text.length <= LONG_PARAGRAPH_CHARS || sentences.size <= LONG_PARAGRAPH_SENTENCES) {
+                return text.trim()
+            }
+            val i = sentences.indexOfFirst { at <= it.last }.let { if (it < 0) sentences.lastIndex else it }
+            val from = (i - 2).coerceAtLeast(0)
+            val to = (i + 1).coerceAtMost(sentences.lastIndex)
+            return text.substring(sentences[from].first, sentences[to].last + 1).trim()
+        }
+
         private const val PODCAST_SKIP_MS = 60_000
+        private const val BROWSE_ROOT = "__root__"
+        private const val BROWSE_RECENT = "__recent__"
+        private const val BROWSE_INBOX = "__inbox__"
+        /** Most articles listed in the car (Auto shows a long list poorly anyway). */
+        private const val BROWSE_LIMIT = 100
+        /** How far "go back" / "go forward" move in a podcast episode. */
+        private const val PODCAST_VOICE_SKIP_MS = 30_000
 
         /** How far the reader's skip button goes — shorter, because it is aimed
          *  with your eyes on the transcript rather than blind from an earbud. */
@@ -235,15 +277,20 @@ class TtsService : Service() {
     private var blockDurationsMs: LongArray = LongArray(0)
     private var totalDurationMs = 0L
 
-    override fun onBind(intent: Intent?): IBinder? = null
-
     override fun onCreate() {
         super.onCreate()
         logDbg("service created")
         createChannel()
         mediaSession = MediaSessionCompat(this, "ReadLaterTts").apply {
             setCallback(object : MediaSessionCompat.Callback() {
-                override fun onPlay() = handleResume()
+                override fun onPlay() {
+                    ensureStarted()
+                    handleResume()
+                }
+                // Android Auto: an item picked from the browse list, or a
+                // voice request ("play ... on Earmark").
+                override fun onPlayFromMediaId(mediaId: String?, extras: Bundle?) = playFromBrowser(mediaId)
+                override fun onPlayFromSearch(query: String?, extras: Bundle?) = playFromSearch(query)
                 override fun onPause() = handlePause()
                 override fun onSkipToNext() = handleNext()
                 override fun onSkipToPrevious() = handlePrev()
@@ -307,11 +354,144 @@ class TtsService : Service() {
                 )
             )
             isActive = true
+            // Before anything has played, still offer play (resume the last
+            // article) and browsing to Android Auto.
+            setPlaybackState(
+                PlaybackStateCompat.Builder()
+                    .setActions(
+                        PlaybackStateCompat.ACTION_PLAY or PlaybackStateCompat.ACTION_PLAY_PAUSE or
+                            PlaybackStateCompat.ACTION_PLAY_FROM_MEDIA_ID or PlaybackStateCompat.ACTION_PLAY_FROM_SEARCH
+                    )
+                    .setState(PlaybackStateCompat.STATE_STOPPED, 0L, 1f)
+                    .build()
+            )
+        }
+        sessionToken = mediaSession?.sessionToken
+    }
+
+    // -------------------------------------------------------- media browser (Android Auto)
+
+    /** Whether we've been started (not just bound by Android Auto). */
+    private var started = false
+
+    /**
+     * Android Auto binds rather than starts us, and a bound-only service dies
+     * the moment the car lets go. Playing from the car starts us properly
+     * (and so in the foreground) first.
+     */
+    private fun ensureStarted() {
+        if (started) return
+        runCatching {
+            ContextCompat.startForegroundService(
+                this, Intent(this, TtsService::class.java).setAction(ACTION_ATTACH)
+            )
+        }.onFailure { logDbg("couldn't start for a bound play: ${it.javaClass.simpleName}") }
+    }
+
+    override fun onGetRoot(clientPackageName: String, clientUid: Int, rootHints: Bundle?): MediaBrowserServiceCompat.BrowserRoot {
+        // EXTRA_RECENT: the system (or the car) asking what to offer to resume.
+        val recent = rootHints?.getBoolean(MediaBrowserServiceCompat.BrowserRoot.EXTRA_RECENT) == true
+        val extras = Bundle().apply { if (recent) putBoolean(MediaBrowserServiceCompat.BrowserRoot.EXTRA_RECENT, true) }
+        return MediaBrowserServiceCompat.BrowserRoot(if (recent) BROWSE_RECENT else BROWSE_ROOT, extras)
+    }
+
+    override fun onLoadChildren(parentId: String, result: MediaBrowserServiceCompat.Result<MutableList<MediaBrowserCompat.MediaItem>>) {
+        result.detach()
+        scope.launch {
+            val items = runCatching { browseChildren(parentId) }
+                .onFailure { logDbg("browse $parentId failed: ${it.message}") }
+                .getOrDefault(emptyList())
+            result.sendResult(items.toMutableList())
+        }
+    }
+
+    /** The inbox order last shown in the car, so playing from it walks on through it. */
+    private var browsedInbox: List<String> = emptyList()
+
+    private suspend fun browseChildren(parentId: String): List<MediaBrowserCompat.MediaItem> =
+        withContext(Dispatchers.IO) {
+            val dao = app.database.articleDao()
+            val resume = app.settings.resumeArticleId.takeIf { it.isNotBlank() }?.let { dao.getById(it) }
+            when (parentId) {
+                BROWSE_RECENT -> listOfNotNull(resume?.let { browseItem(it) })
+                BROWSE_ROOT -> listOf(
+                    MediaBrowserCompat.MediaItem(
+                        MediaDescriptionCompat.Builder()
+                            .setMediaId(BROWSE_INBOX)
+                            .setTitle(if (com.readlater.app.BuildConfig.PODCAST_APP) "Episodes" else "Inbox")
+                            .build(),
+                        MediaBrowserCompat.MediaItem.FLAG_BROWSABLE
+                    )
+                )
+                BROWSE_INBOX -> {
+                    val podcasts = com.readlater.app.BuildConfig.PODCAST_APP
+                    val inbox = dao.inboxOnce()
+                        .filter { it.isPodcast() == podcasts }
+                        .sortedByDescending { it.savedAt }
+                    // What you were listening to first, then newest first.
+                    val ordered = (listOfNotNull(resume?.takeIf { r -> inbox.any { it.id == r.id } }) +
+                        inbox.filter { it.id != resume?.id }).take(BROWSE_LIMIT)
+                    browsedInbox = ordered.map { it.id }
+                    ordered.map { browseItem(it) }
+                }
+                else -> emptyList()
+            }
+        }
+
+    private fun browseItem(a: com.readlater.app.data.ArticleEntity) = MediaBrowserCompat.MediaItem(
+        MediaDescriptionCompat.Builder()
+            .setMediaId(a.id)
+            .setTitle(a.title)
+            .setSubtitle(
+                a.siteName?.takeIf { it.isNotBlank() }
+                    ?: runCatching { android.net.Uri.parse(a.url).host?.removePrefix("www.") }.getOrNull()
+            )
+            .build(),
+        MediaBrowserCompat.MediaItem.FLAG_PLAYABLE
+    )
+
+    /** Play an article picked in the car, fetching its text first if the
+     *  phone only has the listing. */
+    private fun playFromBrowser(id: String?) {
+        if (id.isNullOrBlank() || id.startsWith("__")) return
+        ensureStarted()
+        if (id in browsedInbox) app.repository.playQueue = browsedInbox
+        scope.launch {
+            val a = withContext(Dispatchers.IO) { app.database.articleDao().getById(id) } ?: return@launch
+            if (a.html.isNullOrBlank()) app.repository.fetchArticleBody(id)
+            handlePlay(
+                Intent(this@TtsService, TtsService::class.java)
+                    .setAction(ACTION_PLAY)
+                    .putExtra(EXTRA_ARTICLE_ID, id)
+                    .putExtra(EXTRA_START_PARAGRAPH, -1)
+            )
+        }
+    }
+
+    /** "Play <title> on Earmark": the inbox article whose title best matches,
+     *  or, with nothing named, carry on with the last one. */
+    private fun playFromSearch(query: String?) {
+        val q = query?.trim().orEmpty().lowercase()
+        if (q.isEmpty()) { ensureStarted(); handleResume(); return }
+        scope.launch {
+            val podcasts = com.readlater.app.BuildConfig.PODCAST_APP
+            val inbox = withContext(Dispatchers.IO) { app.database.articleDao().inboxOnce() }
+                .filter { it.isPodcast() == podcasts }
+            val words = q.split(' ').filter { it.length > 2 }
+            val best = inbox.maxByOrNull { a ->
+                val t = a.title.lowercase()
+                (if (q in t) 100 else 0) + words.count { it in t }
+            }?.takeIf { a -> words.any { it in a.title.lowercase() } || q in a.title.lowercase() }
+            if (best != null) playFromBrowser(best.id) else { ensureStarted(); handleResume() }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        started = true
         when (intent?.action) {
+            // Started for a play that came in over the car's binding: claim the
+            // foreground now (startForegroundService requires it promptly).
+            ACTION_ATTACH -> startInForeground()
             ACTION_PLAY -> handlePlay(intent)
             ACTION_PAUSE -> handlePause()
             ACTION_RESUME -> handleResume()
@@ -404,6 +584,7 @@ class TtsService : Service() {
 
     override fun onDestroy() {
         logDbg("service destroyed (playing=$isPlaying idx=$currentIndex)")
+        voice.cancel()
         // Best-effort: persist the listening position as we're torn down (the
         // repository scope is app-lived, so this survives us). Not gated on
         // isPlaying — a paused service can still be holding a position the user
@@ -768,8 +949,67 @@ class TtsService : Service() {
             KeyEvent.KEYCODE_MEDIA_PLAY -> if (!isPlaying) handleResume()
             KeyEvent.KEYCODE_MEDIA_PAUSE -> if (isPlaying) handlePause()
             KeyEvent.KEYCODE_MEDIA_NEXT -> handleHighlightCurrent()
-            KeyEvent.KEYCODE_MEDIA_PREVIOUS ->
-                if (podcastFile != null) handleSkipPodcast(PODCAST_SKIP_MS) else handleArchiveAndNextConfirmed()
+            KeyEvent.KEYCODE_MEDIA_PREVIOUS -> when {
+                voiceCommandsReady() -> handleVoiceCommand()
+                podcastFile != null -> handleSkipPodcast(PODCAST_SKIP_MS)
+                else -> handleArchiveAndNextConfirmed()
+            }
+        }
+    }
+
+    // -------------------------------------------------------- voice commands
+
+    private val voice by lazy { VoiceCommands(this) }
+    /** Whether the service was started with microphone access (see startInForeground). */
+    private var micForeground = false
+
+    private fun voiceCommandsReady(): Boolean =
+        app.settings.voiceCommands && articleId != null &&
+            checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED &&
+            (Build.VERSION.SDK_INT < 34 || micForeground) &&
+            voice.available()
+
+    /**
+     * Triple headset tap: pause, beep, listen for one command, act on it.
+     * Playback carries on afterwards if it was playing, unless the command
+     * was to pause (or moved to another article, which handles its own play).
+     */
+    private fun handleVoiceCommand() {
+        if (voice.listening) { voice.cancel(); return }
+        val wasPlaying = isPlaying
+        // Where we are now, before pausing (and the listening) moves it on.
+        val highlightPick = pickHighlight()
+        if (wasPlaying) handlePause()
+        voice.listen { cmd, heard ->
+            logDbg("voice: '$heard' -> $cmd")
+            val resume = wasPlaying
+            when (cmd) {
+                VoiceCommand.HIGHLIGHT -> {
+                    handleHighlightCurrent(highlightPick)
+                    if (resume) handleResume()
+                }
+                VoiceCommand.NEXT_ARTICLE -> {
+                    // Archive and play the next one — what the triple-tap did
+                    // before. Said out loud, it's deliberate: no second confirm.
+                    disarmArchive()
+                    handleArchiveAndNext(keepPlaying = resume)
+                }
+                VoiceCommand.BACK -> {
+                    if (podcastFile != null) handleSkipPodcast(-PODCAST_VOICE_SKIP_MS) else handlePrev()
+                    if (resume) handleResume()
+                }
+                VoiceCommand.FORWARD -> {
+                    if (podcastFile != null) handleSkipPodcast(PODCAST_VOICE_SKIP_MS) else handleNext()
+                    if (resume) handleResume()
+                }
+                VoiceCommand.PAUSE -> {}
+                VoiceCommand.RESUME -> handleResume()
+                null -> {
+                    Toast.makeText(this, heard?.let { "Didn't catch a command: \"$it\"" } ?: "Didn't catch that", Toast.LENGTH_SHORT).show()
+                    if (resume) handleResume()
+                }
+            }
         }
     }
 
@@ -839,23 +1079,48 @@ class TtsService : Service() {
         }
     }
 
+    /** What a highlight gesture would save right now: the paragraph, and the
+     *  part of it (all of it unless it is long). */
+    private class HighlightPick(val paragraph: Int, val text: String, val previous: Boolean, val partial: Boolean)
+
+    /**
+     * Pick what the double tap (or "highlight") saves. If we only just crossed
+     * into the current paragraph, the listener almost certainly meant the one
+     * that just finished, so it's that one — its closing sentences if it is
+     * long. Otherwise the current paragraph, or, when it is long, the sentence
+     * being read with two before it and one after ([sentenceWindow]).
+     */
+    private fun pickHighlight(): HighlightPick? {
+        val words = wordsIntoCurrentParagraph()
+        val previous = words < prevParagraphWordWindow
+        val target = if (previous) prevSpeakable(currentIndex - 1) ?: currentIndex else currentIndex
+        val text = blocks.getOrNull(target)?.let { speakableText(it) } ?: return null
+        val at = when {
+            target != currentIndex -> text.length            // the end of the one that finished
+            words == Float.MAX_VALUE -> null                  // position unknown: the whole paragraph
+            else -> (words * avgCharsPerWord).toInt()
+        }
+        val part = sentenceWindow(text, at)
+        return HighlightPick(target, part, target != currentIndex, part.length < text.trim().length)
+    }
+
     /** Save the currently spoken paragraph as a highlight (double headset tap). */
-    private fun handleHighlightCurrent() {
+    private fun handleHighlightCurrent(pick: HighlightPick? = pickHighlight()) {
         val id = articleId ?: return
-        // If we only just crossed into the current paragraph, the user almost
-        // certainly meant the one that just finished — highlight that instead.
-        val target = if (wordsIntoCurrentParagraph() < prevParagraphWordWindow) {
-            prevSpeakable(currentIndex - 1) ?: currentIndex
-        } else currentIndex
-        val text = blocks.getOrNull(target)?.let { speakableText(it) } ?: return
+        pick ?: return
         // A short beat before committing, as requested — makes the gesture feel
         // deliberate. The target is captured now, so a paragraph advancing in
         // the meantime doesn't change what gets highlighted.
         mainHandler.postDelayed({
-            app.repository.addHighlight(id, text, null, target)
+            app.repository.addHighlight(id, pick.text, null, pick.paragraph)
             Toast.makeText(
                 this,
-                if (target != currentIndex) "Previous paragraph highlighted" else "Paragraph highlighted",
+                when {
+                    pick.previous && pick.partial -> "End of previous paragraph highlighted"
+                    pick.previous -> "Previous paragraph highlighted"
+                    pick.partial -> "Passage highlighted"
+                    else -> "Paragraph highlighted"
+                },
                 Toast.LENGTH_SHORT
             ).show()
         }, 250)
@@ -885,11 +1150,10 @@ class TtsService : Service() {
     /** Archive the current article and advance to the next article in the view the
      *  listener was on (falls back to the inbox), playing it (triple headset tap /
      *  play-through completion / archive-and-next). */
-    private fun handleArchiveAndNext() {
+    private fun handleArchiveAndNext(keepPlaying: Boolean = isPlaying) {
         val id = articleId ?: return
         // Archiving while paused queues the next article up paused; only a
         // live session (or a natural completion) rolls straight into it.
-        val keepPlaying = isPlaying
         scope.launch {
             val current = withContext(Dispatchers.IO) { app.database.articleDao().getById(id) } ?: return@launch
             val next = app.repository.nextAfterInView(current)
@@ -1082,6 +1346,7 @@ class TtsService : Service() {
         pendingStart = false
         reviving = false
         if (forget) app.settings.resumeArticleId = ""
+        voice.cancel()
         cancelPausedTimers()
         isPlaying = false
         disarmArchive()
@@ -1650,14 +1915,18 @@ class TtsService : Service() {
     /** Skip ahead in an episode. Past the end is the end. [announce] is for the
      *  blind gesture: with the reader open you can see the transcript move. */
     private fun handleSkipPodcast(deltaMs: Int, announce: Boolean = true) {
-        val target = podcastPositionMs() + deltaMs
-        logDbg("podcast skip +${deltaMs / 1000}s → ${target / 1000}s of ${podcastDurationMs / 1000}s")
+        val target = (podcastPositionMs() + deltaMs).coerceAtLeast(0)
+        logDbg("podcast skip ${deltaMs / 1000}s → ${target / 1000}s of ${podcastDurationMs / 1000}s")
         if (podcastDurationMs > 0 && target >= podcastDurationMs) {
             handleArticleComplete()
             return
         }
         seekPodcastTo(target)
-        if (announce) Toast.makeText(this, "Skipped ahead ${deltaMs / 1000}s", Toast.LENGTH_SHORT).show()
+        if (announce) Toast.makeText(
+            this,
+            if (deltaMs < 0) "Back ${-deltaMs / 1000}s" else "Skipped ahead ${deltaMs / 1000}s",
+            Toast.LENGTH_SHORT
+        ).show()
     }
 
     /** The podcast speed changed in the reader: carry on from here at the new speed. */
@@ -3212,6 +3481,8 @@ class TtsService : Service() {
 
     private fun updatePlaybackState() {
         val actions = PlaybackStateCompat.ACTION_PLAY or
+            PlaybackStateCompat.ACTION_PLAY_FROM_MEDIA_ID or
+            PlaybackStateCompat.ACTION_PLAY_FROM_SEARCH or
             PlaybackStateCompat.ACTION_PAUSE or
             PlaybackStateCompat.ACTION_PLAY_PAUSE or
             PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
@@ -3394,6 +3665,30 @@ class TtsService : Service() {
     private fun startInForeground() {
         val notification = buildNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            // Also claim the microphone, for the triple-tap voice commands:
+            // from Android 14 a service may only listen in the background if it
+            // took microphone access while the app was on screen. Started from
+            // the background (a headset resuming a stopped service) that is
+            // refused, so fall back to playback alone — triple-tap then does
+            // what it did before voice commands.
+            val wantMic = app.settings.voiceCommands &&
+                checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+            if (wantMic && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                try {
+                    startForeground(
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                    )
+                    micForeground = true
+                    return
+                } catch (e: Exception) {
+                    logDbg("foreground with microphone refused: ${e.javaClass.simpleName}")
+                }
+            }
+            micForeground = false
             startForeground(
                 NOTIFICATION_ID,
                 notification,

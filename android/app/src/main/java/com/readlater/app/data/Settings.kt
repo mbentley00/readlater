@@ -73,6 +73,21 @@ class Settings(context: Context) {
             prefs.edit().putBoolean(KEY_PODCASTS_TAB, value).apply()
         }
 
+    /** Headset triple-tap listens for a spoken command ("highlight", "next
+     *  article", "go back", "go forward") instead of archiving and skipping. */
+    var voiceCommands: Boolean
+        get() = prefs.getBoolean(KEY_VOICE_COMMANDS, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_VOICE_COMMANDS, value).apply()
+        }
+
+    /** The microphone permission has been asked for once at launch. */
+    var askedMicPermission: Boolean
+        get() = prefs.getBoolean(KEY_ASKED_MIC, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_ASKED_MIC, value).apply()
+        }
+
     /** Article list sort order (name of a SortMode enum value). */
     var listSort: String
         get() = prefs.getString(KEY_LIST_SORT, "NEWEST").orEmpty()
@@ -221,6 +236,8 @@ class Settings(context: Context) {
         const val KEY_PODCAST_SPEED = "podcast_speed"
         const val KEY_SKIP_PODCAST_ADS = "skip_podcast_ads"
         const val KEY_PODCASTS_TAB = "podcasts_tab"
+        const val KEY_VOICE_COMMANDS = "voice_commands"
+        const val KEY_ASKED_MIC = "asked_mic_permission"
         const val KEY_CACHED_VIEWS = "cached_views_json"
         const val KEY_CACHED_PODCASTS = "cached_podcasts_json"
         const val KEY_CACHED_BOOKS = "cached_books_json"
