@@ -1682,6 +1682,41 @@ async function main() {
     r = await api('POST', `/api/feeds/${fThree.id}/episodes/take`, { guid: 'old-1', backlog: true });
     assert.strictEqual(r.status, 409, 'and is not processed twice');
 
+    // The list and notes are stored at each check: showing them reads no feed.
+    let feedHits = 0;
+    let extraItem = `<item><title>Published since</title><guid>new-5</guid>
+      <description>Fresh notes</description>
+      <enclosure url="${feedBase}/feed-episode.mp3?n=5" type="audio/mpeg"/></item>`;
+    feedServer.removeAllListeners('request');
+    feedServer.on('request', (req2, res2) => {
+      feedHits++;
+      res2.writeHead(200, { 'Content-Type': 'application/rss+xml' });
+      res2.end(`<?xml version="1.0"?><rss><channel><title>Test Show</title>${extraItem}${feedItems}</channel></rss>`);
+    });
+    r = await api('GET', `/api/feeds/${fThree.id}/backlog`);
+    assert.strictEqual(r.status, 200);
+    assert.strictEqual(stateOf(r.body, 'old-1'), 'processed', 'states are current on a stored list');
+    assert.strictEqual(stateOf(r.body, 'new-5'), undefined, 'the list is as of the last check');
+    assert.strictEqual(feedHits, 0, 'and the feed was not fetched');
+    await api('PATCH', `/api/feeds/${fThree.id}`, { autoProcess: false });
+    await api('PATCH', `/api/feeds/${fTwo.id}`, { autoProcess: false });
+    await api('POST', '/api/feeds/check');
+    feedHits = 0;
+    r = await api('GET', `/api/feeds/${fThree.id}/backlog`);
+    assert.strictEqual(stateOf(r.body, 'new-5'), 'waiting', 'a check refreshes the stored list');
+    assert.strictEqual(r.body.items.length, 4);
+    r = await api('GET', `/api/feeds/${fThree.id}/episodes/notes?guid=new-5`);
+    assert.strictEqual(r.body.notes, '<p>Fresh notes</p>');
+    assert.strictEqual(feedHits, 0, 'neither list nor notes fetched the feed');
+    // A host answering with an empty page does not wipe the stored list.
+    extraItem = '';
+    const keptItems = feedItems;
+    feedItems = '';
+    await api('POST', '/api/feeds/check');
+    r = await api('GET', `/api/feeds/${fThree.id}/backlog`);
+    assert.strictEqual(r.body.items.length, 4, 'the last good list is kept');
+    feedItems = keptItems;
+
     for (const id of [takenId, backlogId]) for (let i = 0; i < 50; i++) { // let transcription finish before deleting
       r = await api('GET', `/api/articles/${id}`);
       if (!/Transcribing/.test(r.body.excerpt || '')) break;

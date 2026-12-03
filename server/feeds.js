@@ -246,12 +246,14 @@ async function pollOnce(deps) {
   for (const feed of store.listAllFeeds()) {
     try {
       // imageUrl is null until a check has read the show's artwork ('' when it
-      // has none). Until then, skip the caching headers: a quiet feed would
-      // answer 304 forever and its episodes would never get their art.
+      // has none), and the episode list may not be stored yet. Until both are,
+      // skip the caching headers: a quiet feed would answer 304 forever.
       const artKnown = feed.imageUrl != null;
-      const got = await fetchFeed(feed.url, artKnown ? { etag: feed.etag, lastModified: feed.lastModified } : {});
+      const complete = artKnown && store.hasFeedCatalog(feed.id);
+      const got = await fetchFeed(feed.url, complete ? { etag: feed.etag, lastModified: feed.lastModified } : {});
       if (got.unchanged) { store.touchFeed(feed.id, { checkedAt: Date.now() }); continue; }
       const parsed = parseFeed(got.xml);
+      store.saveFeedCatalog(feed.id, parsed.items);
       if (!artKnown) {
         // Episodes taken before artwork was tracked: give them theirs, once.
         const n = store.backfillFeedArt(feed.id,

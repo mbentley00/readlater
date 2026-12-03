@@ -297,6 +297,28 @@ CREATE TABLE IF NOT EXISTS feed_items (
   PRIMARY KEY (feedId, guid)
 );
 
+-- Every episode a feed listed when it was last read, so a show's back catalogue
+-- and show notes are answered from here rather than by fetching the feed while
+-- someone waits. Only a cache: feed_items above remains the record of what has
+-- been seen and taken. [hash] is of the stored items, so an unchanged feed is
+-- not rewritten at every check. notes comes last: listing never reads it.
+CREATE TABLE IF NOT EXISTS feed_catalog (
+  feedId TEXT PRIMARY KEY REFERENCES feeds(id) ON DELETE CASCADE,
+  hash TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS feed_catalog_items (
+  feedId TEXT NOT NULL REFERENCES feeds(id) ON DELETE CASCADE,
+  guid TEXT NOT NULL,
+  pos INTEGER NOT NULL,
+  title TEXT,
+  url TEXT NOT NULL,
+  publishedAt INTEGER,
+  durationS INTEGER,
+  imageUrl TEXT,
+  notes TEXT,
+  PRIMARY KEY (feedId, guid)
+);
+
 -- Where an episode's audio can be fetched from, for an article that came from a
 -- feed: the app downloads it from the publisher to play it. A side table for
 -- the same reason article_problems is one — an articles column would sit behind
@@ -1492,6 +1514,42 @@ function open(dataDir) {
           lastModified: lastModified ?? null,
           error: error ?? null,
         }),
+
+    hasFeedCatalog: (feedId) =>
+      !!prep('fch', 'SELECT 1 FROM feed_catalog WHERE feedId = ?').get(feedId),
+
+    /** Replace what is stored of a feed's episode list with [items], as
+     *  feeds.parseFeed gave them. An empty list is ignored: a host serving an
+     *  error page as a success should not wipe a good one. */
+    saveFeedCatalog: (feedId, items) => {
+      if (!items.length) return;
+      const hash = require('crypto').createHash('sha1').update(JSON.stringify(items)).digest('hex');
+      const old = prep('fcg', 'SELECT hash FROM feed_catalog WHERE feedId = ?').get(feedId);
+      if (old && old.hash === hash) return;
+      const ins = prep('fcii', `INSERT OR IGNORE INTO feed_catalog_items
+        (feedId, guid, pos, title, url, publishedAt, durationS, imageUrl, notes)
+        VALUES (@feedId, @guid, @pos, @title, @url, @publishedAt, @durationS, @imageUrl, @notes)`);
+      sqlite.transaction(() => {
+        // The feed may have been unsubscribed while it was being fetched.
+        if (!prep('fcx', 'SELECT 1 FROM feeds WHERE id = ?').get(feedId)) return;
+        prep('fcid', 'DELETE FROM feed_catalog_items WHERE feedId = ?').run(feedId);
+        items.forEach((i, pos) => ins.run({
+          feedId, guid: i.guid, pos, title: i.title, url: i.url, publishedAt: i.publishedAt,
+          durationS: i.durationS, imageUrl: i.imageUrl, notes: i.notes,
+        }));
+        prep('fcs', `INSERT INTO feed_catalog (feedId, hash) VALUES (?, ?)
+          ON CONFLICT(feedId) DO UPDATE SET hash = excluded.hash`).run(feedId, hash);
+      })();
+    },
+
+    /** The stored episode list, in the feed's own order, without show notes. */
+    listFeedCatalog: (feedId) =>
+      prep('fcil', `SELECT guid, title, url, publishedAt, durationS, imageUrl FROM feed_catalog_items
+        WHERE feedId = ? ORDER BY pos`).all(feedId),
+
+    /** One stored episode's show notes: {notes}, or undefined if not listed. */
+    getFeedCatalogNotes: (feedId, guid) =>
+      prep('fcin', 'SELECT notes FROM feed_catalog_items WHERE feedId = ? AND guid = ?').get(feedId, String(guid)),
 
     feedItemSeen: (feedId, guid) =>
       !!prep('fis', 'SELECT 1 FROM feed_items WHERE feedId = ? AND guid = ?').get(feedId, String(guid)),

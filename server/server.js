@@ -277,6 +277,14 @@ async function saveFeedEpisode({ feed, item, buf, picked = false }) {
   return a;
 }
 
+/** Fetch and parse a subscribed feed now, storing its episode list. Throws
+ *  when it can't be read. */
+async function readFeed(feed) {
+  const parsed = feeds.parseFeed((await feeds.fetchFeed(feed.url)).xml);
+  store.saveFeedCatalog(feed.id, parsed.items);
+  return parsed;
+}
+
 /** Most feeds one import may add — a big OPML export is ~100 shows. */
 const FEED_IMPORT_MAX = 200;
 
@@ -315,6 +323,7 @@ async function subscribeFeed(userId, rawUrl, { autoProcess = true } = {}) {
   // Everything in it right now counts as already seen: a subscription
   // starts with the next episode published, not the back catalogue.
   store.markFeedItemsSeen(feed.id, parsed.items.map((i) => i.guid));
+  store.saveFeedCatalog(feed.id, parsed.items);
   console.log(`feed added "${feed.title}" (${feedUrl}) — ${parsed.items.length} existing episode(s) marked seen${autoProcess ? '' : ', new ones will wait'}`);
   return { status: 201, body: { ...feed, userId: undefined, existingEpisodes: parsed.items.length } };
 }
@@ -1696,22 +1705,27 @@ const server = http.createServer(async (req, res) => {
       const n = store.setFeedAutoProcess(parts[2], user.id, b.autoProcess);
       return json(res, n ? 200 : 404, n ? { ok: true, autoProcess: b.autoProcess } : { error: 'no such feed' });
     }
-    // GET /api/feeds/:id/backlog — every episode the show's feed lists now,
+    // GET /api/feeds/:id/backlog — every episode the show's feed lists,
     // newest first, each marked: processed (has an article), waiting (under
     // New), or available — the back catalogue subscribing left alone, plus
-    // anything archived from New. Read live from the feed, so it can be slow.
+    // anything archived from New. The list is as of the last check of the feed
+    // (see feed_catalog); read live only when none is stored yet.
     if (req.method === 'GET' && parts[1] === 'feeds' && parts[3] === 'backlog' && parts.length === 4) {
       const feed = store.getFeed(parts[2], user.id);
       if (!feed) return json(res, 404, { error: 'no such feed' });
-      let parsed;
-      try {
-        parsed = feeds.parseFeed((await feeds.fetchFeed(feed.url)).xml);
-      } catch (e) {
-        return json(res, 502, { error: `could not read the feed: ${e.message}` });
+      let listed = store.listFeedCatalog(feed.id);
+      let art = feed.imageUrl || null;
+      if (!listed.length) {
+        try {
+          const parsed = await readFeed(feed);
+          listed = parsed.items;
+          art = art || parsed.imageUrl || null;
+        } catch (e) {
+          return json(res, 502, { error: `could not read the feed: ${e.message}` });
+        }
       }
       const states = new Map(store.feedItemStates(feed.id).map((s) => [s.guid, s]));
-      const art = feed.imageUrl || parsed.imageUrl || null;
-      const items = parsed.items.map((i) => {
+      const items = listed.map((i) => {
         const s = states.get(i.guid);
         return {
           guid: i.guid, title: i.title || 'Untitled episode', publishedAt: i.publishedAt,
@@ -1720,12 +1734,13 @@ const server = http.createServer(async (req, res) => {
           articleId: (s && s.articleId) || null,
         };
       }).sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
-      return json(res, 200, { feedId: feed.id, title: feed.title || parsed.title || '', items });
+      return json(res, 200, { feedId: feed.id, title: feed.title || '', items });
     }
     // GET /api/feeds/:id/episodes/notes?guid=… (or ?articleId=… for one
     // already processed) — the episode's show notes, as a small safe subset of
-    // HTML. Stored with a waiting episode; otherwise read from the feed once
-    // and kept. {notes: ''} when the feed gives none.
+    // HTML. Stored with a waiting episode or the feed's episode list; read
+    // from the feed only when neither has it. {notes: ''} when the feed gives
+    // none.
     if (req.method === 'GET' && parts[1] === 'feeds' && parts[3] === 'episodes' && parts[4] === 'notes'
         && parts.length === 5) {
       const feed = store.getFeed(parts[2], user.id);
@@ -1735,11 +1750,13 @@ const server = http.createServer(async (req, res) => {
       const guid = row ? row.guid : url.searchParams.get('guid') || '';
       if (row && row.notes != null) return json(res, 200, { guid, notes: row.notes });
       if (!guid) return json(res, 404, { error: 'no such episode' });
-      let found;
-      try {
-        found = feeds.parseFeed((await feeds.fetchFeed(feed.url)).xml).items.find((i) => i.guid === guid);
-      } catch (e) {
-        return json(res, 502, { error: `could not read the feed: ${e.message}` });
+      let found = store.getFeedCatalogNotes(feed.id, guid);
+      if (!found) {
+        try {
+          found = (await readFeed(feed)).items.find((i) => i.guid === guid);
+        } catch (e) {
+          return json(res, 502, { error: `could not read the feed: ${e.message}` });
+        }
       }
       if (!found) return json(res, 404, { error: 'that episode is no longer in the feed' });
       if (row) store.setFeedItemNotes(feed.id, guid, found.notes);
@@ -1764,8 +1781,7 @@ const server = http.createServer(async (req, res) => {
       if (!item && parts[4] === 'take' && b.backlog === true) {
         let found;
         try {
-          found = feeds.parseFeed((await feeds.fetchFeed(feed.url)).xml).items
-            .find((i) => i.guid === String(b.guid || ''));
+          found = (await readFeed(feed)).items.find((i) => i.guid === String(b.guid || ''));
         } catch (e) {
           return json(res, 502, { error: `could not read the feed: ${e.message}` });
         }
