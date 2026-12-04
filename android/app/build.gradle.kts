@@ -21,8 +21,8 @@ android {
         applicationId = "com.readlater.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 104
-        versionName = "5.63"
+        versionCode = 105
+        versionName = "5.64"
     }
 
     // Two apps from one codebase, signed with the same key and signed in to the
@@ -43,8 +43,8 @@ android {
         create("podcasts") {
             dimension = "app"
             applicationId = "com.readlater.podcasts"
-            versionCode = 10
-            versionName = "1.9"
+            versionCode = 11
+            versionName = "1.10"
             buildConfigField("boolean", "PODCAST_APP", "true")
             buildConfigField("String", "SIBLING_PACKAGE", "\"com.readlater.app\"")
             buildConfigField("String", "APK_NAME", "\"podcasts\"")

@@ -287,6 +287,8 @@ class TtsService : MediaBrowserServiceCompat() {
                     ensureStarted()
                     handleResume()
                 }
+                // "Get ready to resume", without making a sound.
+                override fun onPrepare() = publishResumeTarget()
                 // Android Auto: an item picked from the browse list, or a
                 // voice request ("play ... on Earmark").
                 override fun onPlayFromMediaId(mediaId: String?, extras: Bundle?) = playFromBrowser(mediaId)
@@ -323,12 +325,7 @@ class TtsService : MediaBrowserServiceCompat() {
                 // Bluetooth earbuds translate multi-taps into NEXT/PREVIOUS,
                 // so those are mapped to the same actions.
                 override fun onMediaButtonEvent(mediaButtonEvent: Intent): Boolean {
-                    @Suppress("DEPRECATION")
-                    val event: KeyEvent? = if (Build.VERSION.SDK_INT >= 33) {
-                        mediaButtonEvent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
-                    } else {
-                        mediaButtonEvent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
-                    }
+                    val event = mediaKeyOf(mediaButtonEvent)
                     if (event != null && isOurMediaKey(event.keyCode)) {
                         // Consume both DOWN and UP so the system doesn't also
                         // route the key to another media app; act on DOWN only,
@@ -356,17 +353,46 @@ class TtsService : MediaBrowserServiceCompat() {
             isActive = true
             // Before anything has played, still offer play (resume the last
             // article) and browsing to Android Auto.
-            setPlaybackState(
-                PlaybackStateCompat.Builder()
-                    .setActions(
-                        PlaybackStateCompat.ACTION_PLAY or PlaybackStateCompat.ACTION_PLAY_PAUSE or
-                            PlaybackStateCompat.ACTION_PLAY_FROM_MEDIA_ID or PlaybackStateCompat.ACTION_PLAY_FROM_SEARCH
-                    )
-                    .setState(PlaybackStateCompat.STATE_STOPPED, 0L, 1f)
-                    .build()
-            )
+            setPlaybackState(idlePlaybackState(PlaybackStateCompat.STATE_STOPPED))
         }
         sessionToken = mediaSession?.sessionToken
+        publishResumeTarget()
+    }
+
+    private fun idlePlaybackState(state: Int): PlaybackStateCompat =
+        PlaybackStateCompat.Builder()
+            .setActions(
+                PlaybackStateCompat.ACTION_PLAY or PlaybackStateCompat.ACTION_PLAY_PAUSE or
+                    PlaybackStateCompat.ACTION_PREPARE or
+                    PlaybackStateCompat.ACTION_PLAY_FROM_MEDIA_ID or PlaybackStateCompat.ACTION_PLAY_FROM_SEARCH
+            )
+            .setState(state, PlaybackStateCompat.PLAYBACK_POSITION_UNKNOWN, 0f)
+            .build()
+
+    /**
+     * With nothing loaded, show the article Play would resume as a paused item.
+     * Android Auto connects to a fresh service, and one reporting "stopped" with
+     * no title looks like it has nothing to carry on with, so the car goes to
+     * another app. Nothing is loaded or played here.
+     */
+    private fun publishResumeTarget() {
+        val id = app.settings.resumeArticleId.takeIf { it.isNotBlank() } ?: return
+        scope.launch {
+            val a = withContext(Dispatchers.IO) { app.database.articleDao().getById(id) } ?: return@launch
+            // A real load that got here first owns the session.
+            if (articleId != null || reviving) return@launch
+            mediaSession?.setMetadata(
+                MediaMetadataCompat.Builder()
+                    .putString(MediaMetadataCompat.METADATA_KEY_MEDIA_ID, a.id)
+                    .putString(MediaMetadataCompat.METADATA_KEY_TITLE, a.title)
+                    .putString(
+                        MediaMetadataCompat.METADATA_KEY_ARTIST,
+                        listOfNotNull(a.byline, a.siteName).filter { it.isNotBlank() }.joinToString(" · ")
+                    )
+                    .build()
+            )
+            mediaSession?.setPlaybackState(idlePlaybackState(PlaybackStateCompat.STATE_PAUSED))
+        }
     }
 
     // -------------------------------------------------------- media browser (Android Auto)
@@ -509,10 +535,27 @@ class TtsService : MediaBrowserServiceCompat() {
             // System-delivered media buttons (MediaButtonReceiver in the
             // manifest) route into the session callback.
             Intent.ACTION_MEDIA_BUTTON -> {
-                MediaButtonReceiver.handleIntent(mediaSession, intent)
+                // The receiver used startForegroundService, which crashes the
+                // app unless we go foreground, whatever the key turns out to be.
+                startInForeground()
+                // Act on our keys here and now: MediaButtonReceiver.handleIntent
+                // delivers them to the session callback later, so the check
+                // below stopped the service before Play had been seen.
+                val event = mediaKeyOf(intent)
+                if (event != null && isOurMediaKey(event.keyCode)) {
+                    if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                        logDbg("media button keyCode=${event.keyCode} (via receiver)")
+                        dispatchMediaKey(event.keyCode)
+                    }
+                } else {
+                    MediaButtonReceiver.handleIntent(mediaSession, intent)
+                }
                 // A cold start from a key that didn't bring anything back
                 // (pause, next…) has nothing to do.
-                if (articleId == null && !reviving) stopSelf()
+                if (articleId == null && !reviving) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
             }
             else -> if (articleId == null) stopSelf()
         }
@@ -922,6 +965,14 @@ class TtsService : MediaBrowserServiceCompat() {
     private val archiveConfirmWindowMs = 5_000L
     private var archiveArmedFor: String? = null
     private var archiveArmedAt = 0L
+
+    private fun mediaKeyOf(intent: Intent): KeyEvent? =
+        if (Build.VERSION.SDK_INT >= 33) {
+            intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
+        }
 
     private fun isOurMediaKey(code: Int) = code == KeyEvent.KEYCODE_HEADSETHOOK ||
         code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ||
