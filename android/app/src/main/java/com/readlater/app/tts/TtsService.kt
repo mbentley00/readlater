@@ -83,6 +83,7 @@ class TtsService : MediaBrowserServiceCompat() {
         const val ACTION_PAUSE = "com.readlater.app.tts.action.PAUSE"
         const val ACTION_RESUME = "com.readlater.app.tts.action.RESUME"
         const val ACTION_NEXT = "com.readlater.app.tts.action.NEXT"
+        private const val CUSTOM_ARCHIVE_NEXT = "com.readlater.app.tts.custom.ARCHIVE_NEXT"
         const val ACTION_PREV = "com.readlater.app.tts.action.PREV"
         const val ACTION_STOP = "com.readlater.app.tts.action.STOP"
         const val ACTION_SET_POSITION = "com.readlater.app.tts.action.SET_POSITION"
@@ -297,6 +298,14 @@ class TtsService : MediaBrowserServiceCompat() {
                 override fun onSkipToNext() = handleNext()
                 override fun onSkipToPrevious() = handlePrev()
                 override fun onStop() = handleStop()
+                // The extra button in Android Auto. A deliberate press, so no
+                // second confirm; paused stays paused on the next one.
+                override fun onCustomAction(action: String?, extras: Bundle?) {
+                    if (action != CUSTOM_ARCHIVE_NEXT) return
+                    logDbg("custom action: archive & next")
+                    disarmArchive()
+                    handleArchiveAndNext()
+                }
 
                 // Lock-screen seekbar drag → jump to the matching paragraph.
                 override fun onSeekTo(pos: Long) {
@@ -3543,15 +3552,16 @@ class TtsService : MediaBrowserServiceCompat() {
         val state = if (isPlaying) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED
         // Estimated position drives the lock-screen progress bar; speed 1.0
         // lets the system advance it smoothly between paragraph updates.
-        mediaSession?.setPlaybackState(
-            PlaybackStateCompat.Builder()
-                .setActions(actions)
-                .setState(
-                    state, timelinePositionMs(),
-                    if (!isPlaying) 0f else if (podcastFile != null) trackSpeed else 1.0f
-                )
-                .build()
-        )
+        val builder = PlaybackStateCompat.Builder()
+            .setActions(actions)
+            .setState(
+                state, timelinePositionMs(),
+                if (!isPlaying) 0f else if (podcastFile != null) trackSpeed else 1.0f
+            )
+        if (articleId != null) {
+            builder.addCustomAction(CUSTOM_ARCHIVE_NEXT, "Archive & next", R.drawable.ic_archive_next)
+        }
+        mediaSession?.setPlaybackState(builder.build())
     }
 
     private fun updateMetadata() {
