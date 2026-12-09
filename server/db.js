@@ -499,8 +499,13 @@ function buildArticleWhere(userId, {
     // The unary + keeps the userId indexes out of the plan, so the rowid set
     // drives the lookup instead of being a filter on a walk of every article.
     where[0] = '+a.userId = @userId';
+    // CROSS JOIN pins article_audio (a few hundred rows) as the outer loop.
+    // As a plain JOIN SQLite chose to walk every one of the user's articles
+    // and open each table row to read its id for the probe — the whole
+    // library off the disk, ~90 s cold. Hark syncs this every half hour in the
+    // background, so the server froze every half hour.
     where.unshift(`a.rowid IN (
-      SELECT x.rowid FROM articles x JOIN article_audio au ON au.articleId = x.id WHERE x.userId = @userId
+      SELECT x.rowid FROM article_audio au CROSS JOIN articles x ON x.id = au.articleId WHERE x.userId = @userId
       UNION SELECT x.rowid FROM articles x WHERE x.userId = @userId AND x.url LIKE 'audio:%')`);
   }
   // How the article was saved (android-share, browser-page, email, …): the web
@@ -510,8 +515,12 @@ function buildArticleWhere(userId, {
     sources.forEach((s, i) => { args[`src${i}`] = String(s); });
   }
   // Badly-saved articles (see quality.js): their own list, and out of the main one.
-  if (problemsOnly) where.push('EXISTS (SELECT 1 FROM article_problems p WHERE p.articleId = a.id)');
-  else if (excludeProblems) where.push('NOT EXISTS (SELECT 1 FROM article_problems p WHERE p.articleId = a.id)');
+  // As rowid sets, for the same reason as collapseBooks below: `p.articleId =
+  // a.id` would open every candidate's table row just to read its id.
+  // CROSS JOIN keeps the small problems table as the outer loop (see podcastsOnly).
+  const problemRids = 'SELECT x.rowid FROM article_problems p CROSS JOIN articles x ON x.id = p.articleId WHERE p.userId = @userId';
+  if (problemsOnly) where.push(`a.rowid IN (${problemRids})`);
+  else if (excludeProblems) where.push(`a.rowid NOT IN (${problemRids})`);
   if (archivedOnly) where.push('a.archived = 1');
   else if (!includeArchived) where.push('a.archived = 0');
   if (favoriteOnly) where.push('a.favorite = 1');
@@ -544,16 +553,21 @@ function buildArticleWhere(userId, {
   // chapters "belong" mirrors the list's own filters — archived state, the
   // favorites filter, problems left out — so in the Inbox the row stands for
   // your next unread chapter and in the Archive for the first filed one.
-  // Articles outside any book never reach the subquery (book_chapters is keyed
-  // by articleId), so the cost is a couple of index probes per chapter.
+  //
+  // Written as a rowid set built from book_chapters (a few hundred rows), NOT
+  // as `NOT EXISTS (… c.articleId = a.id)`: that form needed a.id for every
+  // candidate, and id isn't in the userId indexes, so counting the Archive
+  // (~24k rows) opened every archived article's table row — over a minute on
+  // the production volume with a cold cache, stalling the whole server. As a
+  // rowid set the count stays a COVERING index scan.
   if (collapseBooks) {
     const same = [];
     if (archivedOnly) same.push('a2.archived = 1');
     else if (!includeArchived) same.push('a2.archived = 0');
     if (favoriteOnly) same.push('a2.favorite = 1');
     if (excludeProblems) same.push('NOT EXISTS (SELECT 1 FROM article_problems p2 WHERE p2.articleId = a2.id)');
-    where.push(`NOT EXISTS (SELECT 1 FROM book_chapters c WHERE c.articleId = a.id
-      AND c.articleId != (SELECT c2.articleId FROM book_chapters c2 JOIN articles a2 ON a2.id = c2.articleId
+    where.push(`a.rowid NOT IN (SELECT x.rowid FROM book_chapters c CROSS JOIN articles x ON x.id = c.articleId
+      WHERE c.articleId != (SELECT c2.articleId FROM book_chapters c2 JOIN articles a2 ON a2.id = c2.articleId
         WHERE c2.bookId = c.bookId${same.map((s) => ` AND ${s}`).join('')}
         ORDER BY c2.position LIMIT 1))`);
   }

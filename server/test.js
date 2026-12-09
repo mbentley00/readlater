@@ -2377,6 +2377,22 @@ function testPdfRunJoining() {
   assert.deepStrictEqual(lines.map((l) => l.text),
     ['77 Massachusetts Avenue', 'mitpress.mit', 'The Future Was Here']);
   console.log('PDF hyphenation-point runs join into whole words: OK');
+
+  // Superscript note references (MIT Press's Teaching Reactors: 9pt body,
+  // 5.4pt marks raised 4pt) are dropped, not turned into lines of their own.
+  const r9 = (str, x, w, y, size = 9) =>
+    ({ str, width: w, height: size, fontName: 'f2', transform: [size, 0, 0, size, x, y] });
+  const noted = runsToLines([
+    r9('been experiments with uranium.”', 60, 116), r9('116', 176.5, 8.5, 573.4, 5.4),
+    r9(' Of those elite colleges, only Columbia', 185, 180),
+    r9('and MIT possessed reactors.', 60, 120, 555.4),
+    // a full-size number on the line is text, not a mark
+    r9('in 1958', 60, 30, 541.4), r9('42', 92, 8, 545.4),
+  ].map((it) => (it.transform[5] = it.transform[5] || 569.4, it)));
+  assert.deepStrictEqual(noted.map((l) => l.text),
+    ['been experiments with uranium.” Of those elite colleges, only Columbia',
+      'and MIT possessed reactors.', 'in 1958', '42']);
+  console.log('PDF note reference marks dropped: OK');
 }
 
 function testPdfPageFurniture() {
@@ -2433,6 +2449,18 @@ function testPdfPageFurniture() {
   assert.strictEqual(r.para(2), 4, 'hyphen/space differences ignored');
   assert.strictEqual(r.text('Third para is here', 1), 3, 'highlight follows its text');
   assert.strictEqual(r.text('nowhere to be found', 2), 4, 'falls back to its paragraph');
+
+  // A book's trailing endnotes/bibliography/index go; notes followed by more
+  // prose (per-chapter notes) stay.
+  const prose = (i) => `Paragraph ${i} of the story, long enough to read as prose. `.repeat(4);
+  const book = [...Array.from({ length: 20 }, (_, i) => prose(i)),
+    'Chapter Notes 1. Alex Smith, “Historical Interlude,”',
+    ...Array.from({ length: 30 }, (_, i) => `${i + 2}. Play Meter, May 19${70 + i}, ${i + 3}.`)];
+  const cut = cleanPdfParagraphs(book);
+  assert.strictEqual(cut.paras.length, 20, 'endnotes cut');
+  assert.strictEqual(cut.map[book.length - 1], 19, 'positions in the notes fall back to the last prose');
+  const perChapter = [...book, ...Array.from({ length: 40 }, (_, i) => prose(i + 100))];
+  assert.strictEqual(cleanPdfParagraphs(perChapter).paras.length, perChapter.length, 'notes with prose after them stay');
   console.log('PDF page furniture ✔');
 }
 

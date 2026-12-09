@@ -112,6 +112,12 @@ function runsToLines(items) {
       continue;
     }
     const y = Math.round(item.transform[5]);
+    // Footnote/endnote reference marks ("…uranium.”¹¹⁶ Of those…"): a run of
+    // digits or note symbols set smaller than the line and raised off its
+    // baseline. Left in, the raised baseline made each one a line of its
+    // own, so the reader showed "116" as a paragraph and broke the sentence
+    // around it. Readers here don't want the markers at all, so drop them.
+    if (line && isNoteMark(item, str, line)) continue;
     if (line && Math.abs(y - line.y) <= 2) {
       const size = Math.abs(item.transform[0]) || item.height || line.height || 12;
       const gap = x - line.last;
@@ -122,13 +128,26 @@ function runsToLines(items) {
       line.end = Math.max(line.end, end);
       line.last = end;
     } else {
-      line = { y, x, end, last: end, text: str, height: item.height || 12 };
+      line = { y, x, end, last: end, text: str, height: item.height || 12, size: runSize(item) };
       lines.push(line);
     }
     line.font = item.fontName;
     spaceAfter = /\s$/.test(raw);
   }
   return lines;
+}
+
+const runSize = (item) => Math.abs(item.transform[0]) || item.height || 12;
+
+/** A superscript note reference on [line]: digits/note symbols only, at most
+ *  ~80% of the line's type size, with its baseline raised above the line's
+ *  but by less than the line's own size (so not the next line up). */
+function isNoteMark(item, str, line) {
+  if (!/^[\d*†‡§¶,\-–]{1,6}$/.test(str)) return false;
+  const size = runSize(item);
+  if (!line.size || size > line.size * 0.8) return false;
+  const rise = item.transform[5] - line.y;
+  return rise > 1 && rise < line.size;
 }
 
 // Per-page stamps that publisher download portals print on every page. MIT
@@ -225,6 +244,26 @@ function cleanPdfParagraphs(input) {
       if (map[i] > end) map[i] -= n;
       else if (map[i] >= start) map[i] = Math.max(start - 1, 0);
     }
+  }
+
+  // A book's endnotes (and the bibliography and index after them): from a
+  // "Notes" heading to the end. Only when everything from there on reads as
+  // reference matter — short paragraphs, nearly all with numbers in them
+  // (in From Pinballs to Pixels: median 44 chars, 89% with digits, against
+  // 651 chars for the prose) — so notes printed after each chapter, with more
+  // chapters following, are never cut. Not in the first 15%: that is the
+  // table of contents' "Chapter Notes . . . 383".
+  const NOTES_HEAD = /^(?:Chapter Notes|Notes|Endnotes|Notes and Sources)(?:\s|$)/;
+  for (let i = Math.ceil(out.length * 0.15); i < out.length; i++) {
+    if (!NOTES_HEAD.test(out[i])) continue;
+    const tail = out.slice(i);
+    if (tail.length < 5) break;
+    const lens = tail.map((p) => p.length).sort((a, b) => a - b);
+    const digits = tail.filter((p) => /\d/.test(p)).length / tail.length;
+    if (lens[lens.length >> 1] >= 150 || digits < 0.75) continue;
+    out.splice(i);
+    for (let k = 0; k < map.length; k++) if (map[k] >= i) map[k] = Math.max(i - 1, 0);
+    break;
   }
   return { paras: out, map };
 }
