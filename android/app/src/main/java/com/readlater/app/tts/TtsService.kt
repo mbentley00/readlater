@@ -153,6 +153,8 @@ class TtsService : MediaBrowserServiceCompat() {
         private const val BROWSE_INBOX = "__inbox__"
         /** Most articles listed in the car (Auto shows a long list poorly anyway). */
         private const val BROWSE_LIMIT = 100
+        /** How far ahead Android Auto's "Up next" list reaches. */
+        private const val QUEUE_LIMIT = 50
         /** How far "go back" / "go forward" move in a podcast episode. */
         private const val PODCAST_VOICE_SKIP_MS = 30_000
 
@@ -297,6 +299,8 @@ class TtsService : MediaBrowserServiceCompat() {
                 override fun onPause() = handlePause()
                 override fun onSkipToNext() = handleNext()
                 override fun onSkipToPrevious() = handlePrev()
+                // A pick from Android Auto's "Up next" list.
+                override fun onSkipToQueueItem(id: Long) = skipToQueueItem(id)
                 override fun onStop() = handleStop()
                 // The extra button in Android Auto. A deliberate press, so no
                 // second confirm; paused stays paused on the next one.
@@ -487,10 +491,10 @@ class TtsService : MediaBrowserServiceCompat() {
 
     /** Play an article picked in the car, fetching its text first if the
      *  phone only has the listing. */
-    private fun playFromBrowser(id: String?) {
+    private fun playFromBrowser(id: String?, fromQueue: Boolean = false) {
         if (id.isNullOrBlank() || id.startsWith("__")) return
         ensureStarted()
-        if (id in browsedInbox) app.repository.playQueue = browsedInbox
+        if (!fromQueue && id in browsedInbox) app.repository.playQueue = browsedInbox
         scope.launch {
             val a = withContext(Dispatchers.IO) { app.database.articleDao().getById(id) } ?: return@launch
             if (a.html.isNullOrBlank()) app.repository.fetchArticleBody(id)
@@ -501,6 +505,83 @@ class TtsService : MediaBrowserServiceCompat() {
                     .putExtra(EXTRA_START_PARAGRAPH, -1)
             )
         }
+    }
+
+    // -------------------------------------------------------- "Up next" (Android Auto)
+
+    /** The article ids in the session's queue, in order, the playing one first.
+     *  A queue item's id is its index here. */
+    private var sessionQueueIds: List<String> = emptyList()
+    /** What [sessionQueueIds] was built from: the playing article and the view
+     *  list (by identity: the app swaps in a new list rather than changing one). */
+    private var sessionQueueFor: String? = null
+    private var sessionQueueView: List<String>? = null
+
+    /**
+     * Publish what plays after this article as the session's queue, so Android
+     * Auto's player offers an "Up next" list you can pick from: the rest of the
+     * book, then the rest of the view it was started from, or, with no view,
+     * the inbox after it, the order play-through would take.
+     */
+    private fun refreshSessionQueue() {
+        val current = articleId
+        if (current == null) {
+            if (sessionQueueFor != null) {
+                sessionQueueFor = null
+                sessionQueueView = null
+                sessionQueueIds = emptyList()
+                mediaSession?.setQueue(null)
+            }
+            return
+        }
+        val view = app.repository.playQueue
+        if (current == sessionQueueFor && view === sessionQueueView) return
+        sessionQueueFor = current
+        sessionQueueView = view
+        scope.launch {
+            val rows = runCatching { withContext(Dispatchers.IO) { upNext(current, view) } }
+                .onFailure { logDbg("up next failed: ${it.message}") }
+                .getOrNull() ?: return@launch
+            if (articleId != current) return@launch
+            sessionQueueIds = rows.map { it.id }
+            mediaSession?.setQueueTitle("Up next")
+            mediaSession?.setQueue(rows.mapIndexed { i, a ->
+                MediaSessionCompat.QueueItem(browseItem(a).description, i.toLong())
+            })
+            updatePlaybackState()
+        }
+    }
+
+    /** [current] and what follows it, as listing rows, at most [QUEUE_LIMIT]. */
+    private suspend fun upNext(current: String, view: List<String>): List<com.readlater.app.data.ArticleEntity> {
+        val repo = app.repository
+        val dao = app.database.articleDao()
+        val chapters = repo.bookOf(current)?.chapters?.let { it.drop(it.indexOf(current) + 1) }.orEmpty()
+        val i = repo.queueIndexOf(view, current)
+        val rest = if (i >= 0) view.drop(i + 1).take(QUEUE_LIMIT) else {
+            val podcasts = com.readlater.app.BuildConfig.PODCAST_APP
+            val cur = dao.listingsByIds(listOf(current)).firstOrNull() ?: return emptyList()
+            dao.inboxOnce()
+                .filter { it.isPodcast() == podcasts }
+                .filter { it.savedAt < cur.savedAt || (it.savedAt == cur.savedAt && it.id > cur.id) }
+                .sortedWith(compareByDescending<com.readlater.app.data.ArticleEntity> { it.savedAt }.thenBy { it.id })
+                .take(QUEUE_LIMIT)
+                .map { it.id }
+        }
+        val ids = (listOf(current) + chapters + rest).distinct().take(QUEUE_LIMIT)
+        val byId = dao.listingsByIds(ids).associateBy { it.id }
+        return ids.mapNotNull { byId[it] }
+    }
+
+    private fun skipToQueueItem(queueId: Long) {
+        val target = sessionQueueIds.getOrNull(queueId.toInt()) ?: return
+        if (target == articleId) return
+        logDbg("up next: skip to ${queueId}")
+        // Picked from the inbox fallback: make that the view, so play-through
+        // carries on down the list you just picked from.
+        val repo = app.repository
+        if (repo.queueIndexOf(repo.playQueue, target) < 0) repo.playQueue = sessionQueueIds
+        playFromBrowser(target, fromQueue = true)
     }
 
     /** "Play <title> on Earmark": the inbox article whose title best matches,
@@ -3548,6 +3629,7 @@ class TtsService : MediaBrowserServiceCompat() {
             PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
             PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or
             PlaybackStateCompat.ACTION_SEEK_TO or
+            PlaybackStateCompat.ACTION_SKIP_TO_QUEUE_ITEM or
             PlaybackStateCompat.ACTION_STOP
         val state = if (isPlaying) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED
         // Estimated position drives the lock-screen progress bar; speed 1.0
@@ -3561,7 +3643,12 @@ class TtsService : MediaBrowserServiceCompat() {
         if (articleId != null) {
             builder.addCustomAction(CUSTOM_ARCHIVE_NEXT, "Archive & next", R.drawable.ic_archive_next)
         }
+        // The playing article heads the queue.
+        if (articleId != null && sessionQueueIds.firstOrNull() == articleId) {
+            builder.setActiveQueueItemId(0)
+        }
         mediaSession?.setPlaybackState(builder.build())
+        refreshSessionQueue()
     }
 
     private fun updateMetadata() {

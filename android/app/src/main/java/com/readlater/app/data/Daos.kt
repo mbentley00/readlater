@@ -126,6 +126,14 @@ interface ArticleDao {
     )
     fun byIdsFlow(ids: List<String>): Flow<List<ArticleEntity>>
 
+    /** Listing rows (no bodies) for these ids, in any order. */
+    @Query(
+        "SELECT id, url, title, byline, siteName, excerpt, NULL AS html, savedAt, updatedAt, " +
+            "archived, favorite, readParagraph, dirty, wordCount, paragraphCount, ttsParagraph, " +
+            "imageUrl, publishedAt, problem, problemDetail, audioUrl FROM articles WHERE id IN (:ids)"
+    )
+    suspend fun listingsByIds(ids: List<String>): List<ArticleEntity>
+
     @Query("SELECT * FROM articles WHERE dirty = 1")
     suspend fun getDirty(): List<ArticleEntity>
 

@@ -354,7 +354,7 @@ class Repository(
 
     /** Where [id] sits in [q]. A chapter that isn't itself in the queue stands in
      *  the place of its book (lists show a book as one of its chapters). */
-    private fun queueIndexOf(q: List<String>, id: String): Int {
+    fun queueIndexOf(q: List<String>, id: String): Int {
         val i = q.indexOf(id)
         if (i >= 0) return i
         val book = bookOf(id) ?: return -1
