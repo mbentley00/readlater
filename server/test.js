@@ -67,6 +67,102 @@ function makeTestPdf(text) {
 }
 
 /**
+ * PalmDOC compression, greedy, for building test books: back-references
+ * (3–10 bytes within 2047), space+char pairs, literal runs for high bytes and
+ * plain bytes otherwise — every token the reader's decoder has to handle.
+ */
+function palmdocCompress(src) {
+  const out = [];
+  let i = 0;
+  while (i < src.length) {
+    let bestLen = 0, bestDist = 0;
+    for (let d = 1; d <= Math.min(i, 2047); d++) {
+      let l = 0;
+      while (l < 10 && i + l < src.length && src[i + l - d] === src[i + l]) l++;
+      if (l > bestLen) { bestLen = l; bestDist = d; }
+    }
+    if (bestLen >= 3) {
+      const v = 0x8000 | (bestDist << 3) | (bestLen - 3);
+      out.push(v >> 8, v & 0xff);
+      i += bestLen;
+    } else if (src[i] === 0x20 && i + 1 < src.length && src[i + 1] >= 0x40 && src[i + 1] <= 0x7f) {
+      out.push(src[i + 1] ^ 0x80);
+      i += 2;
+    } else if (src[i] >= 0x80 || (src[i] >= 1 && src[i] <= 8)) {
+      let n = 0;
+      while (n < 8 && i + n < src.length && (src[i + n] >= 0x80 || (src[i + n] >= 1 && src[i + n] <= 8))) n++;
+      out.push(n, ...src.subarray(i, i + n));
+      i += n;
+    } else {
+      out.push(src[i++]);
+    }
+  }
+  return Buffer.from(out);
+}
+
+/**
+ * A MOBI 6 book as KindleGen/Calibre lay one out: PalmDB header and record
+ * table; record 0 with the PalmDOC header, a MOBI header (UTF-8, extra-data
+ * flags 0b11: multibyte overlap plus one size-prefixed trailing entry on every
+ * text record) and EXTH title/author; then ~4 KB PalmDOC-compressed text
+ * records. Built by hand so the test runs the actual container reader.
+ */
+function makeTestMobi({ title = 'The Mobi Book', author = 'M. Writer', chapters = 40, drm = false } = {}) {
+  const html = '<html><head><guide></guide></head><body>'
+    + '<h1>Chapter One</h1><p>The MOBI import pipeline extracted this sentence — with “curly quotes”.</p>'
+    // a note reference, its note (as converted books set them), and an
+    // ordinary superscript that is not a note
+    + '<p>Area grew as r<sup>2</sup> did.<sup><small><a filepos=0000000123><u>1</u></a></small></sup> Then it stopped.</p>'
+    + '<blockquote><sup><small><a filepos=0000000045><u>1</u></a></small></sup> Smith, A Citation Nobody Wants (1999), p. 4.</blockquote>'
+    + Array.from({ length: chapters }, (_, i) =>
+      `<mbp:pagebreak/><h2>Part ${i + 2}</h2><p width="0">Paragraph ${i} repeats words, repeats words, to compress well.</p>`).join('')
+    + '<p>The very last line of the book.</p></body></html>';
+  const text = Buffer.from(html, 'utf8');
+  const RS = 4096;
+  const textRecs = [];
+  for (let o = 0; o < text.length; o += RS) {
+    // Right after the text, the multibyte overlap (0 extra bytes, so one
+    // byte with low bits 0); after it, a 3-byte trailing entry whose last
+    // byte holds its size (0x83). Readers strip from the end inwards.
+    textRecs.push(Buffer.concat([palmdocCompress(text.subarray(o, o + RS)), Buffer.from([0x00]), Buffer.from([0xaa, 0xbb, 0x83])]));
+  }
+  // EXTH: 100 author, 503 title
+  const exthRec = (type, s) => { const d = Buffer.from(s, 'utf8'); const h = Buffer.alloc(8); h.writeUInt32BE(type, 0); h.writeUInt32BE(8 + d.length, 4); return Buffer.concat([h, d]); };
+  const recs = [exthRec(100, author), exthRec(503, title)];
+  let exth = Buffer.concat([Buffer.from('EXTH'), Buffer.alloc(8), ...recs]);
+  exth.writeUInt32BE(exth.length, 4);
+  exth.writeUInt32BE(recs.length, 8);
+  exth = Buffer.concat([exth, Buffer.alloc((4 - (exth.length % 4)) % 4)]);
+  const MOBI_LEN = 0xe8;
+  const rec0 = Buffer.alloc(16 + MOBI_LEN);
+  rec0.writeUInt16BE(2, 0);                 // PalmDOC compression
+  rec0.writeUInt32BE(text.length, 4);
+  rec0.writeUInt16BE(textRecs.length, 8);
+  rec0.writeUInt16BE(RS, 10);
+  rec0.writeUInt16BE(drm ? 2 : 0, 12);      // encryption
+  rec0.write('MOBI', 16, 'latin1');
+  rec0.writeUInt32BE(MOBI_LEN, 20);
+  rec0.writeUInt32BE(2, 24);                // book
+  rec0.writeUInt32BE(65001, 28);            // UTF-8
+  rec0.writeUInt32BE(6, 36);                // MOBI 6
+  rec0.writeUInt32BE(0x40, 0x80);           // EXTH present
+  rec0.writeUInt16BE(0b11, 0xf2);           // extra data flags
+  const nameAt = rec0.length + exth.length;
+  const fullName = Buffer.from('Header Full Name', 'utf8');
+  rec0.writeUInt32BE(nameAt, 0x54);
+  rec0.writeUInt32BE(fullName.length, 0x58);
+  const record0 = Buffer.concat([rec0, exth, fullName, Buffer.alloc(4)]);
+  const records = [record0, ...textRecs];
+  const header = Buffer.alloc(78 + records.length * 8 + 2);
+  header.write('Mobi_Book_DB', 0, 'latin1');
+  header.write('BOOKMOBI', 60, 'latin1');
+  header.writeUInt16BE(records.length, 76);
+  let off = header.length;
+  records.forEach((r, i) => { header.writeUInt32BE(off, 78 + i * 8); off += r.length; });
+  return Buffer.concat([header, ...records]);
+}
+
+/**
  * A real ZIP (deflate + one stored entry) laid out as a minimal EPUB 3. Built
  * by hand for the same reason makeTestPdf is: the test must exercise the actual
  * archive reader, and no ZIP writer ships with the server.
@@ -116,7 +212,7 @@ ${ps.map((p) => `<p>${p}</p>`).join('\n')}
 </package>`, 'utf8') },
     { name: 'OEBPS/cover.jpg', data: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]) },
     { name: 'OEBPS/ch1.xhtml', data: chapter('Chapter One', ['The EPUB import pipeline extracted this sentence.']) },
-    { name: 'OEBPS/ch2.xhtml', data: chapter('Chapter Two', ['And this one came from the second chapter.']) },
+    { name: 'OEBPS/ch2.xhtml', data: chapter('Chapter Two', ['And this one came from the second chapter.<a epub:type="noteref" href="#n1">1</a> Onward.', '<aside epub:type="footnote" id="n1"><p>An EPUB footnote body.</p></aside>']) },
   ];
 
   const locals = [], central = [];
@@ -997,6 +1093,8 @@ async function main() {
     const epubArticle = await res.json();
     assert.ok(epubArticle.textContent.includes('extracted this sentence'), 'epub chapter 1 text');
     assert.ok(epubArticle.textContent.includes('second chapter'), 'epub chapter 2 text (whole spine read)');
+    assert.ok(epubArticle.textContent.includes('second chapter. Onward.'), 'epub noteref mark dropped');
+    assert.ok(!epubArticle.textContent.includes('footnote body'), 'epub footnote body dropped');
     assert.strictEqual(epubArticle.siteName, 'EPUB');
     assert.strictEqual(epubArticle.title, 'The Test Book', 'title from OPF metadata');
     assert.strictEqual(epubArticle.byline, 'A. Writer', 'author from OPF metadata');
@@ -1030,6 +1128,31 @@ async function main() {
     await api('DELETE', `/api/articles/${epubArticle.id}`);
     await api('DELETE', `/api/articles/${sniffedPdf.id}`);
     console.log('  PDF + EPUB import ✔');
+
+    // ---- MOBI import ------------------------------------------------------
+    const mobiBuf = makeTestMobi();
+    res = await upload('/api/import/file?filename=the-mobi-book.mobi', mobiBuf);
+    assert.strictEqual(res.status, 201, 'import/file detects MOBI');
+    const mobiArticle = await res.json();
+    assert.strictEqual(mobiArticle.siteName, 'MOBI');
+    assert.strictEqual(mobiArticle.title, 'The Mobi Book', 'title from EXTH 503');
+    assert.strictEqual(mobiArticle.byline, 'M. Writer', 'author from EXTH 100');
+    assert.ok(mobiArticle.textContent.includes('extracted this sentence — with “curly quotes”'), 'UTF-8 text decompressed');
+    assert.ok(mobiArticle.textContent.includes('Paragraph 39 repeats words'), 'every text record read');
+    assert.ok(mobiArticle.textContent.endsWith('The very last line of the book.'), 'trailing record data stripped');
+    assert.ok(!/ª|»|�/.test(mobiArticle.textContent), 'no trailing-entry bytes leak into the text');
+    assert.ok(mobiArticle.html.includes('<h2>Chapter One</h2>'), 'headings kept, h1 demoted');
+    assert.ok(mobiArticle.textContent.includes('Area grew as r2 did. Then it stopped.'), 'note mark dropped, plain superscript kept');
+    assert.ok(!mobiArticle.textContent.includes('Citation Nobody Wants'), 'note body dropped');
+    res = await upload('/api/import/mobi?filename=again.mobi', mobiBuf);
+    assert.strictEqual((await res.json()).id, mobiArticle.id, 'mobi re-import dedupes');
+    res = await upload('/api/import/mobi?filename=locked.azw', makeTestMobi({ drm: true }));
+    assert.strictEqual(res.status, 400, 'DRM-protected MOBI refused');
+    assert.ok(/DRM/.test((await res.json()).error), 'and says why');
+    res = await upload('/api/import/mobi?filename=actually.pdf', pdfBuf);
+    assert.strictEqual(res.status, 400, 'a PDF posted to /import/mobi is rejected');
+    await api('DELETE', `/api/articles/${mobiArticle.id}`);
+    console.log('  MOBI import ✔');
 
     // ---- audio (podcast) import: stub now, transcript fills in the background
     const mp3Buf = Buffer.concat([Buffer.from('ID3'), Buffer.alloc(64)]);

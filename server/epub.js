@@ -144,6 +144,49 @@ function spineDocuments(opfXml, opfPath) {
 
 const BLOCKS = 'p, h1, h2, h3, h4, h5, h6, li, blockquote, pre, dd, dt, figcaption';
 
+// Footnotes and endnotes are left out of imported books, as they are of PDFs
+// (pdf.js): the reader is for the text, and a note number mid-sentence, or a
+// run of citations after every chapter, only gets in its way.
+const NOTE_MARK = /^\s*[[(]?[\d*†‡§¶]{1,4}[\])]?\s*$/;
+const NOTE_LINK = 'a[href], a[filepos]';
+
+/** A note reference: a link whose text is just a note mark, superscript or
+ *  explicitly tagged as one (EPUB 3 epub:type / DPUB-ARIA role). */
+function isNoteRef(el) {
+  const type = `${el.getAttribute('epub:type') || ''} ${el.getAttribute('role') || ''}`;
+  if (/noteref/.test(type)) return true;
+  if (!NOTE_MARK.test(el.textContent || '')) return false;
+  const tag = el.tagName.toLowerCase();
+  if (tag === 'sup') return !!el.querySelector(NOTE_LINK);
+  return tag === 'a' && !!el.closest('sup');
+}
+
+/** Note bodies tagged as such, and every reference mark in the text. */
+function dropNotes(root) {
+  for (const el of root.querySelectorAll('aside, section, div, ol, ul, li, p')) {
+    const type = `${el.getAttribute('epub:type') || ''} ${el.getAttribute('role') || ''}`;
+    if (/\b(?:doc-)?(?:foot|end|rear)notes?\b/.test(type)) el.remove();
+  }
+  for (const el of root.querySelectorAll('sup, a')) {
+    if (el.isConnected !== false && isNoteRef(el)) el.remove();
+  }
+}
+
+/**
+ * An untagged note body, as converted books (MOBI especially) set them: a
+ * block that opens with a linked note number pointing back into the text —
+ * "<sup><a filepos=…>26</a></sup> Ho Ping-ti, …".
+ */
+function isNoteEntry(block) {
+  for (let n = block.firstChild; n; n = n.nextSibling) {
+    if (n.nodeType === 3) { if (n.textContent.trim()) return false; continue; }
+    if (n.nodeType !== 1) continue;
+    const link = n.matches(NOTE_LINK) ? n : n.querySelector(NOTE_LINK);
+    return !!link && NOTE_MARK.test(n.textContent || '') && block.textContent.trim().length > (n.textContent || '').trim().length;
+  }
+  return false;
+}
+
 /**
  * One XHTML document → article HTML. Headings stay headings (they are the
  * chapter titles, and the reader shows them), everything else becomes a
@@ -153,6 +196,10 @@ function documentToParagraphs(xhtml) {
   const { document } = parseHTML(xhtml);
   for (const el of document.querySelectorAll('script, style, svg, nav, head')) el.remove();
   const body = document.querySelector('body') || document;
+  // Note bodies first: they're recognised by the number they open with,
+  // which dropNotes would otherwise strip as a reference mark.
+  for (const el of body.querySelectorAll(BLOCKS)) if (isNoteEntry(el)) el.remove();
+  dropNotes(body);
 
   const out = [];
   for (const el of body.querySelectorAll(BLOCKS)) {
@@ -247,4 +294,4 @@ async function epubToArticle(buf, filename) {
   };
 }
 
-module.exports = { epubToArticle };
+module.exports = { epubToArticle, documentToParagraphs, escapeText, MAX_TEXT_CHARS };

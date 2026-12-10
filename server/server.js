@@ -32,6 +32,7 @@ const topics = require('./topics');
 const { extractReadable } = require('./extract');
 const pdf = require('./pdf');
 const epub = require('./epub');
+const mobi = require('./mobi');
 const photo = require('./photo');
 const transcribe = require('./transcribe');
 const feeds = require('./feeds');
@@ -59,7 +60,7 @@ const AUDIO_IMPORT_MAX_BYTES = 100 * 1024 * 1024;
 /**
  * Which document format an uploaded buffer holds, from its bytes rather than
  * its filename or Content-Type — the uploader shouldn't have to be right about
- * either. Returns 'pdf', 'epub', 'audio', or null.
+ * either. Returns 'pdf', 'epub', 'mobi', 'audio', or null.
  */
 function sniffDocument(buf) {
   if (buf.length >= 5 && buf.subarray(0, 5).toString('latin1') === '%PDF-') return 'pdf';
@@ -70,6 +71,8 @@ function sniffDocument(buf) {
     if (buf.subarray(30, 60).toString('latin1').startsWith('mimetypeapplication/epub+zip')) return 'epub';
     if (buf.includes('META-INF/container.xml')) return 'epub';
   }
+  // MOBI: a PalmDB file whose type/creator, at a fixed offset, is BOOKMOBI.
+  if (mobi.isMobi(buf)) return 'mobi';
   // Audio (a downloaded podcast episode shared out of the player): MP3 by ID3
   // tag or bare frame sync, M4A/AAC by the ftyp box, plus Ogg / WAV / FLAC.
   if (buf.length >= 12) {
@@ -2187,19 +2190,19 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    // ---- document import: a raw PDF, EPUB or audio body → an article.
+    // ---- document import: a raw PDF, EPUB, MOBI or audio body → an article.
     // /file sniffs the format from the bytes (what the web uploader posts);
-    // /pdf, /epub and /audio name it explicitly. Audio (a podcast episode
+    // /pdf, /epub, /mobi and /audio name it explicitly. Audio (a podcast episode
     // shared out of the player) is transcribed in the background: the response
     // is a "Transcribing…" stub that fills in when the transcript lands.
     if (req.method === 'POST' && parts[1] === 'import' && parts.length === 3
-        && ['pdf', 'epub', 'file', 'audio'].includes(parts[2])) {
+        && ['pdf', 'epub', 'mobi', 'file', 'audio'].includes(parts[2])) {
       const buf = await readBodyBuffer(req,
-        parts[2] === 'pdf' || parts[2] === 'epub' ? IMPORT_MAX_BYTES : AUDIO_IMPORT_MAX_BYTES);
+        ['pdf', 'epub', 'mobi'].includes(parts[2]) ? IMPORT_MAX_BYTES : AUDIO_IMPORT_MAX_BYTES);
       const kind = sniffDocument(buf);
       if (!kind || (parts[2] !== 'file' && kind !== parts[2])) {
         return json(res, 400, {
-          error: parts[2] === 'file' ? 'not a PDF, EPUB or audio file' : `not a ${parts[2].toUpperCase()} file`,
+          error: parts[2] === 'file' ? 'not a PDF, EPUB, MOBI or audio file' : `not a ${parts[2].toUpperCase()} file`,
         });
       }
       const fallbackName = kind === 'audio' ? 'audio.mp3' : `document.${kind}`;
@@ -2257,6 +2260,8 @@ const server = http.createServer(async (req, res) => {
       try {
         parsed = kind === 'pdf'
           ? await pdf.pdfToArticle(buf, filename)
+          : kind === 'mobi'
+          ? await mobi.mobiToArticle(buf, filename)
           : await epub.epubToArticle(buf, filename);
       } catch (e) {
         return json(res, 400, { error: `could not parse ${kind.toUpperCase()}: ${e.message}` });
@@ -2265,7 +2270,7 @@ const server = http.createServer(async (req, res) => {
         return json(res, 400, {
           error: kind === 'pdf'
             ? 'no extractable text (scanned/image-only PDF?)'
-            : 'no extractable text (DRM-protected or image-only EPUB?)',
+            : `no extractable text (DRM-protected or image-only ${kind.toUpperCase()}?)`,
         });
       }
       // dedupe on content hash so re-importing the same file updates in place
@@ -2275,7 +2280,7 @@ const server = http.createServer(async (req, res) => {
       const fields = withSkipRules(user.id, {
         title: sanitizeString(parsed.title) || filename,
         byline: sanitizeString(parsed.byline, 200) || null,
-        siteName: kind === 'pdf' ? 'PDF' : 'EPUB',
+        siteName: kind.toUpperCase(),
         excerpt: sanitizeString(parsed.textContent.replace(/\s+/g, ' ').trim(), 300),
         html: parsed.html,
         textContent: parsed.textContent.slice(0, 500000),

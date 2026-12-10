@@ -508,9 +508,9 @@ function page({ title, body, user, active = '', nonce = '', script = '', article
       <a href="/highlights?sort=random" class="${active === 'highlights-random' ? 'active' : ''}">Random Highlights</a>
       <a href="/topics" class="${active === 'topics' ? 'active' : ''}" title="Find highlighted articles by what they are about, e.g. “eastern European history before 1900”">Topics</a>
       <a href="/books" class="${active === 'books' ? 'active' : ''}" title="Articles grouped as the chapters of a book">Books</a>
-      <button type="button" id="import-doc" class="nav-import" title="Add a PDF or EPUB as an article; an audio file (a downloaded podcast episode) is transcribed into one">Import</button>
+      <button type="button" id="import-doc" class="nav-import" title="Add a PDF, EPUB or MOBI as an article; an audio file (a downloaded podcast episode) is transcribed into one">Import</button>
       <input type="file" id="doc-file" multiple hidden
-        accept=".pdf,.epub,.mp3,.m4a,.aac,.ogg,.opus,.wav,.flac,application/pdf,application/epub+zip,audio/*">
+        accept=".pdf,.epub,.mobi,.prc,.mp3,.m4a,.aac,.ogg,.opus,.wav,.flac,application/pdf,application/epub+zip,application/x-mobipocket-ebook,audio/*">
     </nav>` : '<nav></nav>';
   const who = user ? `
     <div class="who">
@@ -649,7 +649,7 @@ const SOURCES = {
   phone: { label: 'Saved from phone', sources: ['android-share'] },
   firefox: { label: 'Saved from Firefox', sources: ['browser-page', 'browser-link', 'browser-highlight'] },
   email: { label: 'Saved by email', sources: ['email'] },
-  import: { label: 'Imported PDF/EPUB', sources: ['pdf', 'epub'] },
+  import: { label: 'Imported PDF/EPUB/MOBI', sources: ['pdf', 'epub', 'mobi'] },
   kindle: { label: 'Kindle books', sources: ['kindle'] },
   podcast: { label: 'Podcast transcripts', sources: ['audio'] },
 };
@@ -1174,7 +1174,7 @@ function readerPage(ctx, user, article, url) {
       <button class="act" id="rel-toggle" title="Your highlights from related articles (r)">Related</button>
     </div>`;
   const meta = [article.siteName, article.byline, fmtDate(article.savedAt)].filter(Boolean).map(escapeHtml).join(' · ');
-  // An uploaded PDF/EPUB has no original to go back to: nothing to re-fetch (the
+  // An uploaded PDF/EPUB/MOBI has no original to go back to: nothing to re-fetch (the
   // url is a content hash) and no captured source (the file itself isn't kept).
   // The link would only ever reach "no original source was kept".
   // A Kindle-imported article is keyed kindle:<ASIN>; that ASIN is what makes
@@ -1182,7 +1182,7 @@ function readerPage(ctx, user, article, url) {
   const kindleAsin = (/^kindle:(.+)$/i.exec(article.url || '') || [])[1] || '';
   const kindleHref = (loc) => `https://read.amazon.com/?asin=${encodeURIComponent(kindleAsin.toUpperCase())}`
     + (loc ? `&location=${encodeURIComponent(loc)}` : '');
-  const hasOriginal = !/^(pdf|epub|audio|kindle):/i.test(article.url || '');
+  const hasOriginal = !/^(pdf|epub|mobi|audio|kindle):/i.test(article.url || '');
   const originalLink = hasOriginal
     ? `${meta ? ' · ' : ''}<a href="/read/${escapeHtml(article.id)}/original" target="_blank" rel="noopener noreferrer">view original ↗</a>`
     // An imported book has no captured source, but it does have a real place to
