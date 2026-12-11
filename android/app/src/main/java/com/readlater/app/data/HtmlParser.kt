@@ -28,6 +28,56 @@ sealed class Block {
     data class Caption(val text: String) : Block()
 }
 
+/**
+ * Finds where in an article a highlight made elsewhere belongs. The web
+ * reader saves only the selected text, and a Kindle or photo book counts
+ * paragraphs its own way, so the paragraph is found by looking for the text.
+ */
+object HighlightPlacer {
+    private const val WS = "[\\s\\u00A0]+"
+    private val wsRegex = Regex(WS)
+
+    private fun textOf(b: Block): String? = when (b) {
+        is Block.Paragraph -> b.text
+        is Block.Quote -> b.text
+        is Block.Caption -> b.text
+        is Block.Heading -> b.text
+        is Block.ImageBlock -> null
+    }
+
+    /** [s] as a pattern that matches it whatever the spacing between words. */
+    private fun loose(s: String): Regex? {
+        val words = s.trim().split(wsRegex).filter { it.isNotEmpty() }
+        if (words.isEmpty()) return null
+        return Regex(words.joinToString(WS) { Regex.escape(it) })
+    }
+
+    private fun find(blocks: List<Block>, piece: String, hint: Int?): Pair<Int, String>? {
+        val order = listOfNotNull(hint?.takeIf { it in blocks.indices }) + blocks.indices
+        for (i in order) if (textOf(blocks[i])?.contains(piece) == true) return i to piece
+        val pattern = loose(piece) ?: return null
+        for (i in order) {
+            val m = textOf(blocks[i])?.let { pattern.find(it) } ?: continue
+            return i to m.value
+        }
+        return null
+    }
+
+    /**
+     * The block [text] sits in, and the text to keep for it: the block's own
+     * wording when found (so it can be drawn as an inline span). [hint] is the
+     * server's paragraph, tried first and used when the text can't be found;
+     * -1 when there is nothing to go on (it is then listed but not drawn).
+     */
+    fun place(blocks: List<Block>, text: String, hint: Int?): Pair<Int, String> {
+        find(blocks, text, hint)?.let { return it }
+        // A selection across paragraphs: anchor it where it starts.
+        val lines = text.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+        if (lines.size > 1) find(blocks, lines.first(), hint)?.let { return it.first to text }
+        return (hint?.takeIf { it in blocks.indices } ?: -1) to text
+    }
+}
+
 object HtmlParser {
 
     private val containerTags = setOf(

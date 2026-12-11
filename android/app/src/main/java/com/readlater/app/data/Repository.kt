@@ -193,6 +193,57 @@ class Repository(
         settings.cachedPodcastsJson.takeIf { it.isNotBlank() }
             ?.let { runCatching { api.parsePodcasts(it) }.getOrNull() }
 
+    /** A show and the episodes of it that can be played now, for the car. */
+    class ShowEpisodes(val key: String, val title: String, val episodes: List<ArticleEntity>)
+
+    /** What an episode's show goes by: its feed's id, or, for one that came
+     *  from no subscribed feed, its site name. Null when neither is known. */
+    private fun showKeyOf(a: ArticleEntity, data: PodcastsData?, feedByTitle: Map<String, String>): String? =
+        data?.episodeShow?.get(a.id)
+            ?: a.siteName?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }?.let { feedByTitle[it] ?: "site:$it" }
+
+    private fun feedByTitle(data: PodcastsData?): Map<String, String> =
+        data?.shows.orEmpty().associate { it.title.trim().lowercase() to it.id }
+
+    /** Remember that an episode of [a]'s show was just played. */
+    fun noteShowListened(a: ArticleEntity) {
+        if (!a.isPodcast()) return
+        bgScope.launch {
+            val data = cachedPodcasts()
+            val key = showKeyOf(a, data, feedByTitle(data)) ?: return@launch
+            settings.showListenedAt = settings.showListenedAt + (key to System.currentTimeMillis())
+        }
+    }
+
+    /**
+     * Shows with something to play, the one listened to most recently first.
+     * "Listened" is a play on this phone ([noteShowListened]); before any of
+     * those, the last change to an episode you had started or archived (which
+     * also covers listening done on another device). Shows never listened to
+     * follow, newest episode first. Each show's episodes are newest first.
+     */
+    suspend fun showsByRecentListen(): List<ShowEpisodes> = withContext(Dispatchers.IO) {
+        val data = cachedPodcasts()
+        val byTitle = feedByTitle(data)
+        val titles = data?.shows.orEmpty().associate { it.id to it.title }
+        val played = settings.showListenedAt
+        val listened = mutableMapOf<String, Long>()
+        val inbox = mutableMapOf<String, MutableList<ArticleEntity>>()
+        for (a in articleDao.allArticlesOnce()) {
+            if (!a.isPodcast() || a.problem) continue
+            val key = showKeyOf(a, data, byTitle) ?: continue
+            if ((a.archived || a.ttsParagraph > 0) && a.updatedAt > (listened[key] ?: 0L)) listened[key] = a.updatedAt
+            if (!a.archived) inbox.getOrPut(key) { mutableListOf() }.add(a)
+        }
+        inbox.map { (key, eps) ->
+            val sorted = eps.sortedByDescending { it.savedAt }
+            ShowEpisodes(key, titles[key] ?: sorted.first().siteName?.trim().orEmpty().ifEmpty { "Podcast" }, sorted)
+        }.sortedWith(
+            compareByDescending<ShowEpisodes> { maxOf(played[it.key] ?: 0L, listened[it.key] ?: 0L) }
+                .thenByDescending { it.episodes.first().savedAt }
+        )
+    }
+
     suspend fun fetchPodcasts(): PodcastsData = withContext(Dispatchers.IO) {
         val body = api.podcastsJson()
         api.parsePodcasts(body).also { settings.cachedPodcastsJson = body }
@@ -731,6 +782,55 @@ class Repository(
                 highlightDao.markSynced(highlight.clientId, remote.id)
             } catch (_: Exception) {
                 // Offline — will be pushed by the next syncNow().
+            }
+        }
+    }
+
+    /**
+     * Bring [articleId]'s highlights down from the server (the reader calls
+     * this on open): ones made on the web or another device appear here, and
+     * ones deleted there go. Needs the article's body, to find the paragraph
+     * of a highlight that came without one.
+     */
+    suspend fun pullHighlights(articleId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val html = articleDao.getById(articleId)?.html ?: return@runCatching
+            // Read before the request: only a highlight the server had already
+            // taken by then can be judged deleted by its absence from the reply.
+            val before = highlightDao.byArticleOnce(articleId)
+            val remote = api.getHighlights(articleId)
+            val remoteIds = remote.map { it.id }.toSet()
+            for (h in before) {
+                if (h.synced && h.serverId != null && h.serverId !in remoteIds) {
+                    highlightDao.deleteByClientId(h.clientId)
+                }
+            }
+            val byServerId = before.filter { it.serverId != null }.associateBy { it.serverId }
+            val byClientId = before.associateBy { it.clientId }
+            val missing = remote.filter { r ->
+                val local = byServerId[r.id] ?: r.clientId?.let { byClientId[it] }
+                when {
+                    local == null -> true
+                    !local.synced -> { highlightDao.markSynced(local.clientId, r.id); false }
+                    local.note != r.note -> { highlightDao.upsert(local.copy(note = r.note)); false }
+                    else -> false
+                }
+            }
+            if (missing.isEmpty()) return@runCatching
+            val blocks = HtmlParser.parse(html)
+            // One deleted here while the request was out stays deleted.
+            val now = highlightDao.byArticleOnce(articleId).map { it.clientId }.toSet()
+            val gone = before.map { it.clientId }.toSet() - now
+            for (r in missing) {
+                val clientId = r.clientId ?: "srv-${r.id}"
+                if (clientId in gone) continue
+                val (index, text) = HighlightPlacer.place(blocks, r.text, r.paragraphIndex.takeIf { r.anchored })
+                highlightDao.upsert(
+                    HighlightEntity(
+                        clientId = clientId, serverId = r.id, articleId = articleId, text = text,
+                        note = r.note, paragraphIndex = index, createdAt = r.createdAt, synced = true
+                    )
+                )
             }
         }
     }

@@ -190,6 +190,9 @@ interface HighlightDao {
     @Query("SELECT * FROM highlights WHERE articleId = :articleId ORDER BY createdAt ASC")
     fun byArticle(articleId: String): Flow<List<HighlightEntity>>
 
+    @Query("SELECT * FROM highlights WHERE articleId = :articleId")
+    suspend fun byArticleOnce(articleId: String): List<HighlightEntity>
+
     @Query("SELECT articleId, COUNT(*) AS n FROM highlights GROUP BY articleId")
     fun countsByArticle(): Flow<List<HighlightCount>>
 

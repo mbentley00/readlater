@@ -219,6 +219,19 @@ class Settings(context: Context) {
             prefs.edit().putString("sleep_source", value).apply()
         }
 
+    /** When an episode of each show was last played on this phone (show key →
+     *  ms), for the car's "Recent shows" list. See Repository.showsByRecentListen. */
+    var showListenedAt: Map<String, Long>
+        get() = runCatching {
+            val o = org.json.JSONObject(prefs.getString("show_listened_at", "").orEmpty().ifBlank { "{}" })
+            o.keys().asSequence().associateWith { o.optLong(it) }
+        }.getOrDefault(emptyMap())
+        set(value) {
+            val o = org.json.JSONObject()
+            value.forEach { (k, v) -> o.put(k, v) }
+            prefs.edit().putString("show_listened_at", o.toString()).apply()
+        }
+
     /** Whether play-through was on for [resumeArticleId]. */
     var resumeAutoAdvance: Boolean
         get() = prefs.getBoolean(KEY_RESUME_AUTO_ADVANCE, false)

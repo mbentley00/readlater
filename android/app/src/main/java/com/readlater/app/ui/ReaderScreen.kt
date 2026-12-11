@@ -285,6 +285,12 @@ fun ReaderScreen(
         }
     }
 
+    // Highlights made on the web or another device: fetched on open (once the
+    // body is here, which is what places them). Offline, it just doesn't.
+    LaunchedEffect(articleId, article?.html != null) {
+        if (article?.html != null) repo.pullHighlights(articleId)
+    }
+
     // If a headphone triple-tap archived THIS article and moved playback to the
     // next one while the app was away, follow it — otherwise you come back to
     // the stale, now-archived article with playback happening elsewhere. The
@@ -584,13 +590,17 @@ fun ReaderScreen(
                         // a plain (non-queued) listen of this article is going. The
                         // bottom bar keeps the play/pause transport; this is the
                         // "start a single listen / show it's the active mode" control.
-                        val regularActive = isTtsThisArticle && ttsState.isPlaying && !ttsState.autoAdvance
+                        // Hark always plays through, so there this is the one play
+                        // button and the play-through button below is left out.
+                        val alwaysQueue = com.readlater.app.BuildConfig.PODCAST_APP
+                        val regularActive = isTtsThisArticle && ttsState.isPlaying &&
+                            (alwaysQueue || !ttsState.autoAdvance)
                         IconButton(
                             enabled = a.html != null,
                             onClick = {
                                 when {
                                     regularActive -> sendTtsCommand(context, TtsService.ACTION_PAUSE)
-                                    isTtsThisArticle && !ttsState.isPlaying && !ttsState.autoAdvance ->
+                                    isTtsThisArticle && !ttsState.isPlaying && (alwaysQueue || !ttsState.autoAdvance) ->
                                         sendTtsCommand(context, TtsService.ACTION_RESUME)
                                     else -> {
                                         // Start (or switch to) a plain listen from the
@@ -617,7 +627,7 @@ fun ReaderScreen(
                         // next in the view. Tapping again while it's on turns it back
                         // into an ordinary single-article listen. Tinted while queued
                         // playback of this article is going.
-                        if (!a.archived) {
+                        if (!a.archived && !alwaysQueue) {
                             val playingThrough = isTtsThisArticle && ttsState.autoAdvance
                             IconButton(onClick = {
                                 if (playingThrough) {

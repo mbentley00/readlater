@@ -68,7 +68,12 @@ data class RemoteHighlight(
     val text: String,
     val note: String?,
     val paragraphIndex: Int,
-    val createdAt: Long
+    val createdAt: Long,
+    /** The id its maker gave it (this phone's UUID, "web-…"), if any. */
+    val clientId: String? = null,
+    /** False when the server holds no paragraph for it (a highlight made on
+     *  the web): [paragraphIndex] is then a meaningless 0. */
+    val anchored: Boolean = true
 )
 
 /** A podcast subscription as returned by GET /api/feeds. */
@@ -866,7 +871,9 @@ class ApiClient(private val settings: Settings) {
         text = o.optString("text"),
         note = o.stringOrNull("note"),
         paragraphIndex = o.optInt("paragraphIndex", 0),
-        createdAt = o.optLong("createdAt")
+        createdAt = o.optLong("createdAt"),
+        clientId = o.stringOrNull("clientId")?.takeIf { it.isNotBlank() },
+        anchored = o.has("paragraphIndex") && !o.isNull("paragraphIndex")
     )
 
     private fun JSONObject.stringOrNull(key: String): String? =

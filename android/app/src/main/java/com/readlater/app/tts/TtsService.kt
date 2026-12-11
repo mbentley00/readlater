@@ -151,6 +151,8 @@ class TtsService : MediaBrowserServiceCompat() {
         private const val BROWSE_ROOT = "__root__"
         private const val BROWSE_RECENT = "__recent__"
         private const val BROWSE_INBOX = "__inbox__"
+        private const val BROWSE_SHOWS = "__shows__"
+        private const val BROWSE_SHOW_PREFIX = "__show__:"
         /** Most articles listed in the car (Auto shows a long list poorly anyway). */
         private const val BROWSE_LIMIT = 100
         /** How far ahead Android Auto's "Up next" list reaches. */
@@ -265,7 +267,10 @@ class TtsService : MediaBrowserServiceCompat() {
     // Auto-advance ("binge"): when on, finishing an article archives it and
     // plays the next inbox article, chaining until the user stops. Survives
     // pause/resume and the hop between articles; cleared only by Stop.
-    private var autoAdvance = false
+    // Hark only ever plays through: an episode that finishes is archived and
+    // the next one starts, however playback was begun and whatever stops it.
+    private var autoAdvance = com.readlater.app.BuildConfig.PODCAST_APP
+        set(value) { field = value || com.readlater.app.BuildConfig.PODCAST_APP }
 
     /** Sleep mode's fixed speed; 0 = use the voice settings. */
     private var rateOverride = 0f
@@ -444,25 +449,52 @@ class TtsService : MediaBrowserServiceCompat() {
         }
     }
 
-    /** The inbox order last shown in the car, so playing from it walks on through it. */
-    private var browsedInbox: List<String> = emptyList()
+    /** The lists last shown in the car (by what was browsed, most recent
+     *  last), so playing from one walks on through it. */
+    private val browsedLists = LinkedHashMap<String, List<String>>()
+
+    private fun rememberBrowsed(parentId: String, ids: List<String>) = synchronized(browsedLists) {
+        browsedLists.remove(parentId)
+        browsedLists[parentId] = ids
+    }
+
+    /** The most recently browsed list holding [id], if any. */
+    private fun browsedListOf(id: String): List<String>? = synchronized(browsedLists) {
+        browsedLists.values.lastOrNull { id in it }
+    }
+
+    private fun browseFolder(id: String, title: String, subtitle: String? = null) = MediaBrowserCompat.MediaItem(
+        MediaDescriptionCompat.Builder().setMediaId(id).setTitle(title).setSubtitle(subtitle).build(),
+        MediaBrowserCompat.MediaItem.FLAG_BROWSABLE
+    )
 
     private suspend fun browseChildren(parentId: String): List<MediaBrowserCompat.MediaItem> =
         withContext(Dispatchers.IO) {
             val dao = app.database.articleDao()
             val resume = app.settings.resumeArticleId.takeIf { it.isNotBlank() }?.let { dao.getById(it) }
-            when (parentId) {
-                BROWSE_RECENT -> listOfNotNull(resume?.let { browseItem(it) })
-                BROWSE_ROOT -> listOf(
-                    MediaBrowserCompat.MediaItem(
-                        MediaDescriptionCompat.Builder()
-                            .setMediaId(BROWSE_INBOX)
-                            .setTitle(if (com.readlater.app.BuildConfig.PODCAST_APP) "Episodes" else "Inbox")
-                            .build(),
-                        MediaBrowserCompat.MediaItem.FLAG_BROWSABLE
-                    )
-                )
-                BROWSE_INBOX -> {
+            when {
+                parentId == BROWSE_RECENT -> listOfNotNull(resume?.let { browseItem(it) })
+                parentId == BROWSE_ROOT ->
+                    if (com.readlater.app.BuildConfig.PODCAST_APP) listOf(
+                        browseFolder(BROWSE_INBOX, "Episodes"),
+                        browseFolder(BROWSE_SHOWS, "Recent shows")
+                    ) else listOf(browseFolder(BROWSE_INBOX, "Inbox"))
+                // Shows, the one last listened to first; each opens its episodes.
+                parentId == BROWSE_SHOWS -> app.repository.showsByRecentListen().take(BROWSE_LIMIT).map {
+                    val n = it.episodes.size
+                    browseFolder(BROWSE_SHOW_PREFIX + it.key, it.title, if (n == 1) "1 episode" else "$n episodes")
+                }
+                parentId.startsWith(BROWSE_SHOW_PREFIX) -> {
+                    val key = parentId.removePrefix(BROWSE_SHOW_PREFIX)
+                    val episodes = app.repository.showsByRecentListen().firstOrNull { it.key == key }
+                        ?.episodes.orEmpty()
+                    // The one you were in the middle of first, then newest first.
+                    val ordered = (episodes.filter { it.id == resume?.id } +
+                        episodes.filter { it.id != resume?.id }).take(BROWSE_LIMIT)
+                    rememberBrowsed(parentId, ordered.map { it.id })
+                    ordered.map { browseItem(it) }
+                }
+                parentId == BROWSE_INBOX -> {
                     val podcasts = com.readlater.app.BuildConfig.PODCAST_APP
                     val inbox = dao.inboxOnce()
                         .filter { it.isPodcast() == podcasts }
@@ -470,7 +502,7 @@ class TtsService : MediaBrowserServiceCompat() {
                     // What you were listening to first, then newest first.
                     val ordered = (listOfNotNull(resume?.takeIf { r -> inbox.any { it.id == r.id } }) +
                         inbox.filter { it.id != resume?.id }).take(BROWSE_LIMIT)
-                    browsedInbox = ordered.map { it.id }
+                    rememberBrowsed(parentId, ordered.map { it.id })
                     ordered.map { browseItem(it) }
                 }
                 else -> emptyList()
@@ -494,7 +526,7 @@ class TtsService : MediaBrowserServiceCompat() {
     private fun playFromBrowser(id: String?, fromQueue: Boolean = false) {
         if (id.isNullOrBlank() || id.startsWith("__")) return
         ensureStarted()
-        if (!fromQueue && id in browsedInbox) app.repository.playQueue = browsedInbox
+        if (!fromQueue) browsedListOf(id)?.let { app.repository.playQueue = it }
         scope.launch {
             val a = withContext(Dispatchers.IO) { app.database.articleDao().getById(id) } ?: return@launch
             if (a.html.isNullOrBlank()) app.repository.fetchArticleBody(id)
@@ -792,6 +824,7 @@ class TtsService : MediaBrowserServiceCompat() {
             // ...and the target for a Play press after Android closes the player.
             app.settings.resumeArticleId = article.id
             app.settings.resumeAutoAdvance = autoAdvance
+            if (com.readlater.app.BuildConfig.PODCAST_APP) app.repository.noteShowListened(article)
             articleTitle = article.title
             articleSite = article.siteName?.takeIf { it.isNotBlank() }
                 ?: runCatching { android.net.Uri.parse(article.url).host?.removePrefix("www.") }.getOrNull().orEmpty()
@@ -1430,6 +1463,7 @@ class TtsService : MediaBrowserServiceCompat() {
     /** Toggle binge mode. Turning it on while playing just arms the archive-on-
      *  complete behavior; turning it on while idle also starts playback. */
     private fun handleToggleAutoAdvance() {
+        if (com.readlater.app.BuildConfig.PODCAST_APP) return // always on there
         autoAdvance = !autoAdvance
         Toast.makeText(
             this,
