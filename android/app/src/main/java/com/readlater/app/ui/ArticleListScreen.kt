@@ -322,7 +322,7 @@ fun ArticleListScreen(
         }
     }
 
-    // ---- The Podcasts tab, Pocket Casts-style: New (not processed yet),
+    // ---- The Podcasts tab, Pocket Casts-style: New (all that's come in),
     // Processed, Downloaded — each narrowed to one show by its artwork.
     val podcastPane = onPodcasts && selectedView == null && !searchActive
     var podcasts by remember { mutableStateOf(repo.cachedPodcasts()) }
@@ -366,6 +366,15 @@ fun ArticleListScreen(
     val processedTabShown = remember(processedShown, downloadedShown) {
         val stored = downloadedShown.map { it.id }.toSet()
         processedShown.filter { it.id !in stored }
+    }
+    // New, across all shows: what's waiting and what is already processed (by
+    // you or by itself), by when it came out. Archiving either clears it.
+    // Episodes of shows not subscribed to came from a player, not a feed.
+    val newItems = remember(waitingAll, articles, showOf) {
+        (waitingAll.map { ShowItem.New(it) } +
+            articles.filter { showOf(it) != null }
+                .map { ShowItem.Processed(it, it.publishedAt ?: it.savedAt, null) })
+            .sortedByDescending { it.date ?: Long.MIN_VALUE }
     }
     // Shows with something recent first: a new episode, else a processed one.
     val showsOrdered = remember(podcasts, articles, showOf) {
@@ -426,6 +435,7 @@ fun ArticleListScreen(
         val onScreen = when {
             !podcastPane -> rows.map { it.lead }
             showFilter != null -> showItems.mapNotNull { (it as? ShowItem.Processed)?.article }
+            podcastList == PodcastList.NEW -> newItems.mapNotNull { (it as? ShowItem.Processed)?.article }
             podcastList == PodcastList.DOWNLOADED -> downloadedShown
             else -> processedTabShown
         }
@@ -442,7 +452,7 @@ fun ArticleListScreen(
             r.onSuccess {
                 hiddenWaiting = hiddenWaiting + key
                 sync(showErrors = false)
-                snackbarHostState.showSnackbar("Processing “${ep.title}” — it moves to Processed and downloads to the phone")
+                snackbarHostState.showSnackbar("Processing “${ep.title}” — it downloads to the phone when done")
             }.onFailure {
                 snackbarHostState.showSnackbar("Couldn't process it: ${it.message ?: "unknown error"}")
             }
@@ -502,7 +512,7 @@ fun ArticleListScreen(
                 backlogs = backlogs + (feedId to backlogs[feedId].orEmpty()
                     .map { if (it.guid == ep.guid) it.copy(state = "processed") else it })
                 sync(showErrors = false)
-                snackbarHostState.showSnackbar("Processing “${ep.title}” — it moves to Processed and downloads to the phone")
+                snackbarHostState.showSnackbar("Processing “${ep.title}” — it downloads to the phone when done")
             }.onFailure {
                 snackbarHostState.showSnackbar("Couldn't process it: ${it.message ?: "unknown error"}")
             }
@@ -900,6 +910,9 @@ fun ArticleListScreen(
             } else if (podcastPane) {
                 val shows = podcasts?.shows.orEmpty()
                 val showById = remember(shows) { shows.associateBy { it.id } }
+                // The lists across all shows use the show's artwork; only an
+                // episode of no subscribed show falls back to its own.
+                fun showArt(a: ArticleEntity): String? = showById[showOf(a)]?.imageUrl ?: a.imageUrl
                 if (shows.isNotEmpty()) {
                     ShowStrip(showsOrdered, newCounts, showFilter, onOpenGrid = { showGrid = true }) { showFilter = it }
                 }
@@ -913,7 +926,7 @@ fun ArticleListScreen(
                 ) {
                     PodcastList.entries.forEach { l ->
                         val n = when (l) {
-                            PodcastList.NEW -> waitingShown.size
+                            PodcastList.NEW -> newItems.size
                             PodcastList.PROCESSED -> processedTabShown.size
                             PodcastList.DOWNLOADED -> downloadedShown.size
                         }
@@ -1085,37 +1098,79 @@ fun ArticleListScreen(
                         }
                     }
                 } else if (podcastList == PodcastList.NEW) {
-                    if (waitingShown.isEmpty()) {
+                    if (newItems.isEmpty()) {
                         PodcastEmptyNote(
                             "Nothing new",
                             if (shows.isEmpty()) "Subscribe to a show's feed in Settings."
-                            else if (selShow?.autoProcess == true || (selShow == null && shows.all { it.autoProcess }))
-                                "Shows set to process automatically skip this list — their new episodes go straight to Processed. " +
-                                    "Turn that off for a show to pick its episodes here."
-                            else "New episodes from shows you pick by hand appear here."
+                            else "New episodes from your shows appear here, and stay until you archive them."
                         )
                     } else {
                         LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
-                            itemsIndexed(waitingShown, key = { _, e -> "${e.feedId}/${e.guid}" }) { i, ep ->
+                            itemsIndexed(newItems, key = { _, it -> it.key }) { i, item ->
                                 if (i > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                                WaitingEpisodeRow(
-                                    ep = ep,
-                                    show = showById[ep.feedId],
-                                    busy = "${ep.feedId}/${ep.guid}" in processing,
-                                    onProcess = { processWaiting(ep) },
-                                    onArchive = { archiveWaiting(ep) },
-                                    onOpen = {
-                                        val show = showById[ep.feedId]
-                                        notesTarget = NotesTarget(
-                                            feedId = ep.feedId, guid = ep.guid, articleId = null,
-                                            title = ep.title, showTitle = show?.title,
-                                            imageUrl = ep.imageUrl ?: show?.imageUrl,
-                                            meta = episodeMeta(ep.publishedAt, ep.durationS),
-                                            actionLabel = "Process",
-                                            onAction = { notesTarget = null; processWaiting(ep) }
+                                if (item is ShowItem.Processed) {
+                                    val article = item.article
+                                    val show = showById[showOf(article)]
+                                    val stored = repo.isEpisodeStored(storedKeys, article)
+                                    ProcessedInNewRow(
+                                        title = article.title.ifBlank { article.url },
+                                        showTitle = show?.title ?: article.siteName.orEmpty(),
+                                        imageUrl = showArt(article),
+                                        meta = listOf(episodeMeta(item.date, null), listenedLabel(article))
+                                            .filter { it.isNotBlank() }.joinToString(" · "),
+                                        badge = EpisodeBadge(
+                                            transcribing = article.excerpt == "Transcribing…",
+                                            downloaded = stored,
+                                            downloading = article.id in downloading
+                                        ),
+                                        onOpen = { openArticle(article.id) },
+                                    ) {
+                                        ProcessedEpisodeMenu(
+                                            stored = stored,
+                                            canDownload = article.audioUrl != null && article.id !in downloading,
+                                            // Notes come from the feed, so only for an episode that did.
+                                            onNotes = podcasts?.episodeShow?.get(article.id)?.let { feedId ->
+                                                {
+                                                    notesTarget = NotesTarget(
+                                                        feedId = feedId, guid = null, articleId = article.id,
+                                                        title = article.title, showTitle = show?.title,
+                                                        imageUrl = article.imageUrl ?: show?.imageUrl,
+                                                        meta = "",
+                                                        actionLabel = "Open transcript",
+                                                        onAction = { notesTarget = null; openArticle(article.id) }
+                                                    )
+                                                }
+                                            },
+                                            onDownload = { downloadAudio(article) },
+                                            onRemoveDownload = {
+                                                repo.removeEpisodeAudio(article)
+                                                storedKeys = repo.storedEpisodeKeys()
+                                            },
+                                            onArchive = { repo.toggleArchive(article) },
+                                            onDelete = { repo.deleteArticle(article) },
                                         )
                                     }
-                                )
+                                } else if (item is ShowItem.New) {
+                                    val ep = item.ep
+                                    WaitingEpisodeRow(
+                                        ep = ep,
+                                        show = showById[ep.feedId],
+                                        busy = "${ep.feedId}/${ep.guid}" in processing,
+                                        onProcess = { processWaiting(ep) },
+                                        onArchive = { archiveWaiting(ep) },
+                                        onOpen = {
+                                            val show = showById[ep.feedId]
+                                            notesTarget = NotesTarget(
+                                                feedId = ep.feedId, guid = ep.guid, articleId = null,
+                                                title = ep.title, showTitle = show?.title,
+                                                imageUrl = ep.imageUrl ?: show?.imageUrl,
+                                                meta = episodeMeta(ep.publishedAt, ep.durationS),
+                                                actionLabel = "Process",
+                                                onAction = { notesTarget = null; processWaiting(ep) }
+                                            )
+                                        }
+                                    )
+                                }
                             }
                         }
                     }
@@ -1134,7 +1189,7 @@ fun ArticleListScreen(
                                 if (i > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                                 val stored = repo.isEpisodeStored(storedKeys, article)
                                 ArticleCard(
-                                    article = article,
+                                    article = article.copy(imageUrl = showArt(article)), // for display only
                                     onOpen = { openArticle(article.id) },
                                     onToggleArchive = { repo.toggleArchive(article) },
                                     onToggleFavorite = { repo.toggleFavorite(article) },
@@ -1703,7 +1758,7 @@ private sealed class ShowItem {
 
     class New(val ep: com.readlater.app.data.WaitingEpisode) : ShowItem() {
         override val key get() = "w:${ep.feedId}/${ep.guid}"
-        override val date get() = ep.publishedAt
+        override val date get() = ep.publishedAt ?: ep.seenAt
     }
 
     class Processed(val article: ArticleEntity, override val date: Long?, val durationS: Int?) : ShowItem() {
@@ -1730,7 +1785,7 @@ private fun listenedLabel(article: ArticleEntity): String {
 private fun ProcessedEpisodeMenu(
     stored: Boolean,
     canDownload: Boolean,
-    onNotes: () -> Unit,
+    onNotes: (() -> Unit)?,
     onDownload: () -> Unit,
     onRemoveDownload: () -> Unit,
     onArchive: () -> Unit,
@@ -1743,7 +1798,7 @@ private fun ProcessedEpisodeMenu(
                 tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            DropdownMenuItem(
+            if (onNotes != null) DropdownMenuItem(
                 text = { Text("Show notes") },
                 leadingIcon = { Icon(Icons.AutoMirrored.Filled.Notes, null) },
                 onClick = { open = false; onNotes() }

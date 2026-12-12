@@ -102,7 +102,9 @@ data class WaitingEpisode(
     val title: String,
     val publishedAt: Long?,
     val durationS: Int?,
-    val imageUrl: String?
+    val imageUrl: String?,
+    /** When the server first saw it: its place in the list if the feed gives no date. */
+    val seenAt: Long? = null
 )
 
 /** An episode in a show's feed, from GET /api/feeds/{id}/backlog: the back
@@ -644,7 +646,8 @@ class ApiClient(private val settings: Settings) {
                     title = w.stringOrNull("title") ?: "Untitled episode",
                     publishedAt = w.optLong("publishedAt", 0L).takeIf { it > 0 },
                     durationS = w.optInt("durationS", 0).takeIf { it > 0 },
-                    imageUrl = w.stringOrNull("imageUrl")?.takeIf { it.isNotBlank() }
+                    imageUrl = w.stringOrNull("imageUrl")?.takeIf { it.isNotBlank() },
+                    seenAt = w.optLong("seenAt", 0L).takeIf { it > 0 }
                 )
             },
             episodeShow = (0 until eps.length()).associate { i ->

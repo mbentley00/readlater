@@ -51,12 +51,14 @@ import com.readlater.app.data.WaitingEpisode
 
 /**
  * The Podcasts tab's lists, Pocket Casts-style:
- *  - NEW: episodes a show published that are not processed yet (only shows
- *    with auto-processing off have any). Process or archive them here.
+ *  - NEW: everything your shows published that you haven't archived, newest
+ *    first, whether or not it is processed. Ones not processed can be
+ *    processed or archived here; the rest say how far along they are.
  *  - PROCESSED: episodes transcribed on the server, ready to read or play,
  *    whose audio is not on this phone yet.
  *  - DOWNLOADED: the processed ones whose audio is on this phone.
- * Picking a show swaps these for one combined list (see ShowEpisodeRow) that
+ * These lists mix shows, so each row carries its show's artwork, not the
+ * episode's own. Picking a show swaps these for one combined list (see ShowEpisodeRow) that
  * also holds its back catalogue, read from the feed.
  */
 enum class PodcastList(val label: String) {
@@ -248,8 +250,8 @@ fun episodeMeta(publishedAt: Long?, durationS: Int?): String =
     listOf(publishedAt?.let { relativeDay(it) }.orEmpty(), formatEpisodeDuration(durationS))
         .filter { it.isNotBlank() }.joinToString(" · ")
 
-/** An episode in the New list: not processed. Process it, or archive it;
- *  tap it for its show notes. */
+/** An episode in the New list that is not processed. Process it, or archive
+ *  it; tap it for its show notes. */
 @Composable
 fun WaitingEpisodeRow(
     ep: WaitingEpisode,
@@ -259,18 +261,62 @@ fun WaitingEpisodeRow(
     onArchive: () -> Unit,
     onOpen: () -> Unit,
 ) {
+    NewListRow(
+        title = ep.title,
+        showTitle = show?.title ?: "",
+        imageUrl = show?.imageUrl ?: ep.imageUrl,
+        meta = listOf(
+            episodeMeta(ep.publishedAt, ep.durationS),
+            if (busy) "Processing…" else "Not processed",
+        ).filter { it.isNotBlank() }.joinToString(" · "),
+        onOpen = onOpen,
+    ) {
+        // a filled circle with a bare arrow, so it can't be mistaken for the outlined archive box beside it
+        ProcessButton(busy, onProcess)
+        ArchiveWaitingButton(enabled = !busy, onArchive = onArchive)
+    }
+}
+
+/** An episode in the New list that is already processed: faded, with its
+ *  status spelled out ("Processed · Downloaded") and a menu in place of the
+ *  process button. Tap it to open it. */
+@Composable
+fun ProcessedInNewRow(
+    title: String,
+    showTitle: String,
+    imageUrl: String?,
+    meta: String,
+    badge: EpisodeBadge,
+    onOpen: () -> Unit,
+    menu: @Composable () -> Unit,
+) {
+    NewListRow(title, showTitle, imageUrl, meta, onOpen, badge = badge, actions = menu)
+}
+
+/** The layout both kinds of New row share. With a [badge], it is dealt with
+ *  already, and fades next to the ones still to pick from. */
+@Composable
+private fun NewListRow(
+    title: String,
+    showTitle: String,
+    imageUrl: String?,
+    meta: String,
+    onOpen: () -> Unit,
+    badge: EpisodeBadge? = null,
+    actions: @Composable () -> Unit,
+) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier.fillMaxWidth().clickable(onClick = onOpen).padding(start = 16.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
     ) {
-        val art = ep.imageUrl ?: show?.imageUrl
+        val alpha = if (badge != null) 0.6f else 1f
         Box(
             Modifier.size(56.dp).clip(RoundedCornerShape(8.dp))
                 .background(MaterialTheme.colorScheme.surfaceVariant)
         ) {
-            if (art != null) {
+            if (imageUrl != null) {
                 coil.compose.AsyncImage(
-                    model = art, contentDescription = null,
+                    model = imageUrl, contentDescription = null, alpha = alpha,
                     contentScale = ContentScale.Crop, modifier = Modifier.size(56.dp),
                 )
             }
@@ -278,45 +324,31 @@ fun WaitingEpisodeRow(
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(
-                text = (show?.title ?: "").uppercase(),
+                text = showTitle.uppercase(),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 letterSpacing = 0.6.sp,
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
             Text(
-                text = ep.title,
+                text = title,
                 style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = alpha),
                 maxLines = 2, overflow = TextOverflow.Ellipsis,
             )
-            val meta = listOf(
-                ep.publishedAt?.let { relativeDay(it) }.orEmpty(),
-                formatEpisodeDuration(ep.durationS),
-                if (busy) "Processing…" else "Not processed",
-            ).filter { it.isNotBlank() }.joinToString(" · ")
-            Text(
-                text = meta,
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        if (busy) {
-            Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+            if (meta.isNotBlank()) {
+                Text(
+                    text = meta,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
-        } else {
-            // a filled circle with a bare arrow, so it can't be mistaken for the outlined archive box beside it
-            FilledTonalIconButton(onClick = onProcess) {
-                Icon(Icons.Filled.Download, contentDescription = "Process (download and transcribe)")
+            if (badge != null) {
+                Spacer(Modifier.height(2.dp))
+                EpisodeBadgeRow(badge)
             }
         }
-        IconButton(onClick = onArchive, enabled = !busy) {
-            Icon(
-                Icons.Outlined.Inventory2,
-                contentDescription = "Archive",
-                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-            )
-        }
+        actions()
     }
 }
 

@@ -1576,6 +1576,19 @@ async function main() {
     await api('DELETE', `/api/articles/${badId}`);
     console.log('  Bad saves flagged, hidden, and repaired ✔');
 
+    // ---- audio is spooled to disk as it arrives, within a limit
+    {
+      const { spoolStream } = require('./feeds');
+      const file = path.join(os.tmpdir(), `earmark-spool-${process.pid}`);
+      const bytes = [Buffer.from('ID3'), Buffer.alloc(97)];
+      const got = await spoolStream(bytes, file, 100);
+      assert.strictEqual(got.size, 100, 'a file right at the limit is taken');
+      assert.strictEqual(got.hash, require('crypto').createHash('sha256').update(Buffer.concat(bytes)).digest('hex'));
+      assert.ok(fs.readFileSync(file).equals(Buffer.concat(bytes)), 'written as sent');
+      await assert.rejects(spoolStream(bytes, file, 99, 'too big'), /too big/, 'one past the limit is refused');
+      assert.ok(!fs.existsSync(file), 'and leaves nothing on disk');
+    }
+
     // ---- podcast subscriptions: new episodes arrive on their own
     const episodeBytes = Buffer.concat([Buffer.from('ID3'), Buffer.alloc(96)]);
     let feedItems = `<item><title>An episode from before I subscribed</title>

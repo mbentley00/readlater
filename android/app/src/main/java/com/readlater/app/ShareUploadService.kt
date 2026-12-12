@@ -62,7 +62,7 @@ class ShareUploadService : Service() {
         /** Matches AUDIO_IMPORT_MAX_BYTES on the server, which hangs up past it.
          *  Checked here so an oversized episode says so instead of failing at the
          *  end of a long upload. */
-        const val MAX_AUDIO_BYTES = 100L * 1024 * 1024
+        const val MAX_AUDIO_BYTES = 200L * 1024 * 1024
 
         /** Pocket Casts names a downloaded episode after its episode id, so the
          *  filename alone would title the article `fb520208-cac4-…`. */
@@ -262,7 +262,7 @@ class ShareUploadService : Service() {
         filename.substringAfterLast('.', "").lowercase().takeIf { it.length in 1..5 } ?: "mp3"
 
     private fun tooBig(size: Long) =
-        toast("That episode is ${size / 1024 / 1024} MB — too big to send (limit 100 MB)")
+        toast("That episode is ${size / 1024 / 1024} MB — too big to send (limit ${MAX_AUDIO_BYTES / 1024 / 1024} MB)")
 
     /** Spool the share into our own cache. Once the upload ends it is moved
      *  into [PodcastFiles] for playing (or deleted, if it never got that far). */

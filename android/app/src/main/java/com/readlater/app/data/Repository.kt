@@ -374,9 +374,97 @@ class Repository(
 
     fun article(id: String): Flow<ArticleEntity?> = articleDao.articleFlow(id)
 
-    /** The next inbox article to auto-play after finishing/archiving this one. */
-    suspend fun nextInboxArticle(current: ArticleEntity): ArticleEntity? =
-        withContext(Dispatchers.IO) { articleDao.nextInboxAfter(current.savedAt, current.id, com.readlater.app.BuildConfig.PODCAST_APP) }
+    // ---- What to play when nothing is lined up: the inbox.
+
+    /** Listened to the end (or skipped past) since the app started. Play that
+     *  runs on into the inbox leaves these out, since a plain listen doesn't
+     *  archive what it finishes and would otherwise come round to it again. */
+    private val heard = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+
+    fun markHeard(articleId: String) { heard += articleId }
+
+    /** The [playQueue] made here from the inbox rather than from a view, if
+     *  any: what has been archived since it was made is passed over. */
+    @Volatile
+    private var inboxQueue: List<String>? = null
+
+    private fun playInboxQueue(ids: List<String>) {
+        inboxQueue = ids
+        playQueue = ids
+    }
+
+    /** Inbox rows this app could play next, newest first: not [currentId] (or
+     *  its book), only the first unheard chapter of any other book, and no
+     *  episode whose transcript isn't there. [again] lets heard ones back in. */
+    private suspend fun playableInbox(currentId: String?, again: Boolean = false): List<ArticleEntity> {
+        val rows = articleDao.inboxOnce().filter {
+            it.isPodcast() == com.readlater.app.BuildConfig.PODCAST_APP && it.id != currentId &&
+                !it.transcribing() && it.excerpt != "Transcription failed"
+        }
+        val unheard = rows.map { it.id }.filter { again || it !in heard }.toSet()
+        val currentBook = currentId?.let { bookOf(it) }?.id
+        return rows.filter { a ->
+            val book = bookOf(a.id)
+            a.id in unheard && (book == null ||
+                (book.id != currentBook && book.chapters.first { it in unheard } == a.id))
+        }.sortedWith(compareByDescending<ArticleEntity> { it.savedAt }.thenBy { it.id })
+    }
+
+    /** Episodes already on the phone come first: the others may be unplayable
+     *  where you are (audio isn't fetched on mobile data). No-op for articles. */
+    private fun storedFirst(rows: List<ArticleEntity>): List<ArticleEntity> {
+        if (!com.readlater.app.BuildConfig.PODCAST_APP) return rows
+        val keys = storedEpisodeKeys()
+        return rows.sortedByDescending { isEpisodeStored(keys, it) } // stable: order is kept within each
+    }
+
+    /** What plays after [current] once nothing else is lined up: the inbox from
+     *  there down, then round again from the newest. */
+    suspend fun inboxAfter(current: ArticleEntity): List<String> = withContext(Dispatchers.IO) {
+        val (after, before) = playableInbox(current.id).partition {
+            it.savedAt < current.savedAt || (it.savedAt == current.savedAt && it.id > current.id)
+        }
+        storedFirst(after + before).map { it.id }
+    }
+
+    /** Line the inbox up in random order and return the first to play, or null
+     *  when there is nothing else in it. */
+    suspend fun shuffleInbox(currentId: String?): ArticleEntity? = withContext(Dispatchers.IO) {
+        val rows = playableInbox(currentId).ifEmpty { playableInbox(currentId, again = true) }
+        val ids = storedFirst(rows.shuffled()).map { it.id }
+        val first = firstPlayable(ids, skipArchived = true, cachedWhenOffline = true) ?: return@withContext null
+        playInboxQueue(ids.drop(ids.indexOf(first.id)))
+        first
+    }
+
+    /**
+     * The first of [ids] whose text is here or can be fetched. Archived articles
+     * never get a body eagerly (see syncNow step 5), and neither do inbox rows
+     * that predate the last full sync, so one is fetched the way the reader does
+     * on open rather than ending the queue there. Only a *network* failure gets
+     * past the fetch, so a short run of them means we're offline: then give up,
+     * rather than walk thousands of ids, or with [cachedWhenOffline] (a short
+     * list) go on to one whose text is already here.
+     */
+    private suspend fun firstPlayable(
+        ids: List<String>,
+        skipArchived: Boolean,
+        cachedWhenOffline: Boolean,
+    ): ArticleEntity? {
+        var failedFetches = 0
+        for (id in ids) {
+            val a = articleDao.getById(id) ?: continue
+            if (skipArchived && a.archived) continue
+            if (!a.html.isNullOrBlank()) return a
+            if (failedFetches >= MAX_BODY_FETCH_FAILURES) continue
+            if (fetchArticleBody(id).isSuccess) {
+                articleDao.getById(id)?.takeIf { !it.html.isNullOrBlank() }?.let { return it }
+            } else if (++failedFetches >= MAX_BODY_FETCH_FAILURES && !cachedWhenOffline) {
+                return null
+            }
+        }
+        return null
+    }
 
     /**
      * Ordered article ids of the view the user last opened an article from — the
@@ -391,16 +479,17 @@ class Repository(
 
     /** The id [nextAfterInView] will most likely play after [currentId], for the
      *  reader's "next up" line: the next chapter, else the next in the captured
-     *  view, else — when [currentId] isn't in a captured view (opened from a
-     *  notification, or the app was restarted and the view was lost) — the next
-     *  inbox article, just as the service falls back. Null only at a real end. */
+     *  view, else — at the end of the view, or when [currentId] isn't in one
+     *  (opened from a notification, or the app was restarted and the view was
+     *  lost) — the next from the inbox, just as the service falls back. Null
+     *  only when the inbox has nothing else either. */
     suspend fun nextIdInView(currentId: String): String? = withContext(Dispatchers.IO) {
         bookOf(currentId)?.chapterAfter(currentId)?.let { return@withContext it }
         val q = playQueue
         val i = queueIndexOf(q, currentId)
-        if (i >= 0) return@withContext q.getOrNull(i + 1)
-        val current = articleDao.getById(currentId) ?: return@withContext null
-        articleDao.nextInboxAfter(current.savedAt, current.id, com.readlater.app.BuildConfig.PODCAST_APP)?.id
+        if (i >= 0) q.getOrNull(i + 1)?.let { return@withContext it }
+        val current = articleDao.listingsByIds(listOf(currentId)).firstOrNull() ?: return@withContext null
+        inboxAfter(current).firstOrNull()
     }
 
     /** Where [id] sits in [q]. A chapter that isn't itself in the queue stands in
@@ -422,10 +511,11 @@ class Repository(
     }
 
     /**
-     * The next article to auto-play after [current] when playing through. Prefers
-     * the captured view order ([playQueue]) so queued playback stays within the
-     * view you were on; falls back to the global inbox order when [current] isn't
-     * part of a captured view (e.g. opened from a deep link or notification).
+     * The next article to play after [current]. Prefers the captured view order
+     * ([playQueue]) so playback stays within the view you were on; carries on
+     * into the inbox at the end of that, or when [current] isn't part of a
+     * captured view (e.g. opened from a deep link or notification). Null only
+     * when the inbox has nothing else to play.
      */
     suspend fun nextAfterInView(current: ArticleEntity): ArticleEntity? =
         withContext(Dispatchers.IO) {
@@ -433,29 +523,14 @@ class Repository(
             nextChapter(current.id)?.let { return@withContext it }
             val q = playQueue
             val i = queueIndexOf(q, current.id)
-            if (i < 0) return@withContext nextInboxArticle(current)
-            var failedFetches = 0
-            for (j in i + 1 until q.size) {
-                val a = articleDao.getById(q[j]) ?: continue
-                if (!a.html.isNullOrBlank()) return@withContext a
-                // No cached body. Archived articles never get one eagerly (see
-                // syncNow step 5), and neither do inbox rows that predate the last
-                // full sync — so an unfiltered queue used to hand one of these to
-                // the service, which stops dead on a missing body. Fetch it the
-                // way the reader does on open instead of ending the queue here.
-                // Only a *network* failure gets us past the fetch, so a short run
-                // of them means we're offline: give up rather than walk thousands
-                // of ids. (Skipping is right either way — the article keeps its
-                // place in the view and plays fine once a body is available.)
-                if (fetchArticleBody(a.id).isSuccess) {
-                    articleDao.getById(a.id)
-                        ?.takeIf { !it.html.isNullOrBlank() }
-                        ?.let { return@withContext it }
-                } else if (++failedFetches >= MAX_BODY_FETCH_FAILURES) {
-                    return@withContext null
-                }
+            if (i >= 0) {
+                firstPlayable(q.drop(i + 1), skipArchived = q === inboxQueue, cachedWhenOffline = false)
+                    ?.let { return@withContext it }
             }
-            null // reached the end of the view
+            // Nothing (more) lined up. The inbox becomes the queue, so what
+            // follows carries on down it and "Up next" shows it.
+            val rest = inboxAfter(current)
+            firstPlayable(rest, skipArchived = true, cachedWhenOffline = true)?.also { playInboxQueue(rest) }
         }
 
     /**

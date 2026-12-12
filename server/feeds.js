@@ -22,6 +22,10 @@
  * a title, a date and an <enclosure> url.
  */
 
+const crypto = require('crypto');
+const fs = require('fs');
+const { pipeline } = require('stream/promises');
+
 const MAX_PER_POLL = 3;
 
 /** Feeds are checked this often. Podcasts publish daily at most. */
@@ -204,11 +208,35 @@ async function fetchFeed(url, { etag, lastModified } = {}) {
 }
 
 /**
- * Download an episode. Refuses anything over [maxBytes] — from the
- * Content-Length when the host gives one, and again while reading when it
- * doesn't, so a host that lies cannot fill the disk.
+ * Write a stream of bytes to [file], refusing more than [maxBytes]. Never holds
+ * more than a chunk: an episode can be 200 MB and the server has 512. Returns
+ * {size, hash} (sha256, hex); on failure the file is removed and this throws.
  */
-async function fetchEpisode(url, maxBytes) {
+async function spoolStream(stream, file, maxBytes, tooLarge = 'body too large') {
+  const sha = crypto.createHash('sha256');
+  let size = 0;
+  try {
+    await pipeline(stream, async function* (chunks) {
+      for await (const chunk of chunks) {
+        size += chunk.length;
+        if (size > maxBytes) throw new Error(tooLarge);
+        sha.update(chunk);
+        yield chunk;
+      }
+    }, fs.createWriteStream(file));
+  } catch (e) {
+    try { fs.unlinkSync(file); } catch {}
+    throw e;
+  }
+  return { size, hash: sha.digest('hex') };
+}
+
+/**
+ * Download an episode to [file]. Refuses anything over [maxBytes] — from the
+ * Content-Length when the host gives one, and again while reading when it
+ * doesn't, so a host that lies cannot fill the disk. Returns {file, size, hash}.
+ */
+async function fetchEpisode(url, maxBytes, file) {
   const resp = await fetch(url, {
     headers: { 'User-Agent': UA },
     redirect: 'follow',
@@ -219,14 +247,7 @@ async function fetchEpisode(url, maxBytes) {
   if (declared && declared > maxBytes) {
     throw new Error(`episode is ${Math.round(declared / 1024 / 1024)}MB (limit ${Math.round(maxBytes / 1024 / 1024)}MB)`);
   }
-  const chunks = [];
-  let size = 0;
-  for await (const chunk of resp.body) {
-    size += chunk.length;
-    if (size > maxBytes) throw new Error('episode is too large');
-    chunks.push(chunk);
-  }
-  return Buffer.concat(chunks);
+  return { file, ...await spoolStream(resp.body, file, maxBytes, 'episode is too large') };
 }
 
 // ------------------------------------------------------------------ polling
@@ -235,13 +256,15 @@ async function fetchEpisode(url, maxBytes) {
  * Check every feed once.
  *
  * @param deps.store        the database
- * @param deps.onEpisode    async ({feed, item, buf}) => void — saves + transcribes
+ * @param deps.onEpisode    async ({feed, item, audio}) => void — saves + transcribes;
+ *                          audio is {file, size, hash}, and the file is its to move
+ * @param deps.tempFile     () => a fresh path to download an episode to
  * @param deps.maxBytes     episode size cap
  * @param deps.log
  * @returns how many episodes were taken
  */
 async function pollOnce(deps) {
-  const { store, onEpisode, maxBytes, log = console.log } = deps;
+  const { store, onEpisode, tempFile, maxBytes, log = console.log } = deps;
   let taken = 0;
   for (const feed of store.listAllFeeds()) {
     try {
@@ -274,8 +297,8 @@ async function pollOnce(deps) {
       }
       for (const item of feed.autoProcess === 0 ? [] : fresh.slice(0, MAX_PER_POLL)) {
         try {
-          const buf = await fetchEpisode(item.url, maxBytes);
-          await onEpisode({ feed: show, item, buf });
+          const audio = await fetchEpisode(item.url, maxBytes, tempFile());
+          await onEpisode({ feed: show, item, audio });
           taken++;
         } catch (e) {
           // Mark it seen anyway: a broken enclosure would otherwise be retried
@@ -342,6 +365,6 @@ function feedUrlsFrom(text) {
 
 module.exports = {
   feedUrlsFrom,
-  parseFeed, parseDuration, episodeNotes, fetchFeed, fetchEpisode, pollOnce, start,
+  parseFeed, parseDuration, episodeNotes, fetchFeed, fetchEpisode, spoolStream, pollOnce, start,
   MAX_PER_POLL, POLL_INTERVAL_MS,
 };

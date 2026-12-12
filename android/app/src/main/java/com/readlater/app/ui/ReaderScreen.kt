@@ -230,9 +230,9 @@ fun ReaderScreen(
     val book = books.firstOrNull { articleId in it.chapters }
     var bookDialog by remember { mutableStateOf(false) }
 
-    // While playing through a queue, surface what's next in the view the listener
-    // was on (Repository.playQueue), so the footer can say "Next up: …".
-    val queuedActive = isTtsThisArticle && ttsState.autoAdvance
+    // While listening, surface what plays next: the view the listener was on
+    // (Repository.playQueue), then the inbox. Sleep mode stops instead.
+    val queuedActive = isTtsThisArticle && !ttsState.sleepMode
     // "" while it's being worked out, so the footer doesn't flash "end of the list".
     val nextUpId by produceState<String?>("", articleId, queuedActive) {
         value = ""
@@ -589,7 +589,7 @@ fun ReaderScreen(
                         // to the left of the play-through button and is tinted while
                         // a plain (non-queued) listen of this article is going. The
                         // bottom bar keeps the play/pause transport; this is the
-                        // "start a single listen / show it's the active mode" control.
+                        // "start a listen that archives nothing / show it's the active mode" control.
                         // Hark always plays through, so there this is the one play
                         // button and the play-through button below is left out.
                         val alwaysQueue = com.readlater.app.BuildConfig.PODCAST_APP
@@ -622,11 +622,10 @@ fun ReaderScreen(
                                 else LocalContentColor.current
                             )
                         }
-                        // "Play through": start reading THIS article aloud and keep
-                        // going — archive each one as it finishes and roll on to the
-                        // next in the view. Tapping again while it's on turns it back
-                        // into an ordinary single-article listen. Tinted while queued
-                        // playback of this article is going.
+                        // "Play through": like the play button, which also rolls on
+                        // to the next article, but archives each one as it finishes.
+                        // Tapping again while it's on goes back to leaving them in
+                        // the inbox. Tinted while it is on for this article.
                         if (!a.archived && !alwaysQueue) {
                             val playingThrough = isTtsThisArticle && ttsState.autoAdvance
                             IconButton(onClick = {
@@ -643,7 +642,7 @@ fun ReaderScreen(
                                 Icon(
                                     Icons.AutoMirrored.Filled.PlaylistPlay,
                                     contentDescription = if (playingThrough)
-                                        "Playing through the inbox — tap to stop after this article"
+                                        "Archiving each article as it finishes — tap to leave them in the inbox"
                                     else "Play through: read this aloud, then archive it and play the next",
                                     tint = if (playingThrough) MaterialTheme.colorScheme.primary
                                     else LocalContentColor.current
@@ -918,7 +917,7 @@ fun ReaderScreen(
                 if (queuedActive) {
                     Text(
                         text = nextUpArticle?.title?.let { "Next up: $it" }
-                            ?: if (nextUpId == null) "Next up: end of the list" else "Next up: …",
+                            ?: if (nextUpId == null) "Next up: nothing else to play" else "Next up: …",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,

@@ -84,6 +84,7 @@ class TtsService : MediaBrowserServiceCompat() {
         const val ACTION_RESUME = "com.readlater.app.tts.action.RESUME"
         const val ACTION_NEXT = "com.readlater.app.tts.action.NEXT"
         private const val CUSTOM_ARCHIVE_NEXT = "com.readlater.app.tts.custom.ARCHIVE_NEXT"
+        private const val CUSTOM_RANDOM = "com.readlater.app.tts.custom.RANDOM"
         const val ACTION_PREV = "com.readlater.app.tts.action.PREV"
         const val ACTION_STOP = "com.readlater.app.tts.action.STOP"
         const val ACTION_SET_POSITION = "com.readlater.app.tts.action.SET_POSITION"
@@ -152,6 +153,8 @@ class TtsService : MediaBrowserServiceCompat() {
         private const val BROWSE_RECENT = "__recent__"
         private const val BROWSE_INBOX = "__inbox__"
         private const val BROWSE_SHOWS = "__shows__"
+        /** Not a list: the row at the top of the inbox that plays at random. */
+        private const val BROWSE_RANDOM = "__random__"
         private const val BROWSE_SHOW_PREFIX = "__show__:"
         /** Most articles listed in the car (Auto shows a long list poorly anyway). */
         private const val BROWSE_LIMIT = 100
@@ -264,8 +267,8 @@ class TtsService : MediaBrowserServiceCompat() {
     private var currentIndex = 0
     private var isPlaying = false
 
-    // Auto-advance ("binge"): when on, finishing an article archives it and
-    // plays the next inbox article, chaining until the user stops. Survives
+    // Playing always runs on into a next article (sleep mode aside). With
+    // auto-advance ("binge") on, finishing one also archives it. Survives
     // pause/resume and the hop between articles; cleared only by Stop.
     // Hark only ever plays through: an episode that finishes is archived and
     // the next one starts, however playback was begun and whatever stops it.
@@ -307,9 +310,10 @@ class TtsService : MediaBrowserServiceCompat() {
                 // A pick from Android Auto's "Up next" list.
                 override fun onSkipToQueueItem(id: Long) = skipToQueueItem(id)
                 override fun onStop() = handleStop()
-                // The extra button in Android Auto. A deliberate press, so no
-                // second confirm; paused stays paused on the next one.
+                // The extra buttons in Android Auto. Archiving is a deliberate
+                // press, so no second confirm; paused stays paused on the next one.
                 override fun onCustomAction(action: String?, extras: Bundle?) {
+                    if (action == CUSTOM_RANDOM) { playRandom(); return }
                     if (action != CUSTOM_ARCHIVE_NEXT) return
                     logDbg("custom action: archive & next")
                     disarmArchive()
@@ -385,6 +389,7 @@ class TtsService : MediaBrowserServiceCompat() {
                     PlaybackStateCompat.ACTION_PLAY_FROM_MEDIA_ID or PlaybackStateCompat.ACTION_PLAY_FROM_SEARCH
             )
             .setState(state, PlaybackStateCompat.PLAYBACK_POSITION_UNKNOWN, 0f)
+            .addCustomAction(CUSTOM_RANDOM, "Play something random", R.drawable.ic_shuffle)
             .build()
 
     /**
@@ -503,11 +508,21 @@ class TtsService : MediaBrowserServiceCompat() {
                     val ordered = (listOfNotNull(resume?.takeIf { r -> inbox.any { it.id == r.id } }) +
                         inbox.filter { it.id != resume?.id }).take(BROWSE_LIMIT)
                     rememberBrowsed(parentId, ordered.map { it.id })
-                    ordered.map { browseItem(it) }
+                    (if (ordered.size > 1) listOf(randomItem()) else emptyList()) + ordered.map { browseItem(it) }
                 }
                 else -> emptyList()
             }
         }
+
+    private fun randomItem() = MediaBrowserCompat.MediaItem(
+        MediaDescriptionCompat.Builder()
+            .setMediaId(BROWSE_RANDOM)
+            .setTitle("Play something random")
+            .setSubtitle(if (com.readlater.app.BuildConfig.PODCAST_APP) "Shuffle your episodes" else "Shuffle your inbox")
+            .setIconUri(android.net.Uri.parse("android.resource://$packageName/${R.drawable.ic_shuffle}"))
+            .build(),
+        MediaBrowserCompat.MediaItem.FLAG_PLAYABLE
+    )
 
     private fun browseItem(a: com.readlater.app.data.ArticleEntity) = MediaBrowserCompat.MediaItem(
         MediaDescriptionCompat.Builder()
@@ -524,6 +539,7 @@ class TtsService : MediaBrowserServiceCompat() {
     /** Play an article picked in the car, fetching its text first if the
      *  phone only has the listing. */
     private fun playFromBrowser(id: String?, fromQueue: Boolean = false) {
+        if (id == BROWSE_RANDOM) { playRandom(); return }
         if (id.isNullOrBlank() || id.startsWith("__")) return
         ensureStarted()
         if (!fromQueue) browsedListOf(id)?.let { app.repository.playQueue = it }
@@ -535,6 +551,31 @@ class TtsService : MediaBrowserServiceCompat() {
                     .setAction(ACTION_PLAY)
                     .putExtra(EXTRA_ARTICLE_ID, id)
                     .putExtra(EXTRA_START_PARAGRAPH, -1)
+            )
+        }
+    }
+
+    /** Shuffle the inbox and play from the top of it. What was playing keeps
+     *  its place and stays where it was; "Up next" holds the rest of the
+     *  shuffle. */
+    private fun playRandom() {
+        logDbg("play something random")
+        ensureStarted()
+        scope.launch {
+            val playing = articleId
+            val pick = app.repository.shuffleInbox(playing)
+            if (pick == null) {
+                Toast.makeText(this@TtsService, "Nothing else to play", Toast.LENGTH_SHORT).show()
+                if (articleId == null) handleStop(forget = false) // started for nothing
+                return@launch
+            }
+            articleId?.let { app.repository.saveTtsPosition(it, currentIndex) }
+            handlePlay(
+                Intent(this@TtsService, TtsService::class.java)
+                    .setAction(ACTION_PLAY)
+                    .putExtra(EXTRA_ARTICLE_ID, pick.id)
+                    .putExtra(EXTRA_START_PARAGRAPH, -1)
+                    .putExtra(EXTRA_SPEED, 0f) // a pick of your own ends sleep mode
             )
         }
     }
@@ -552,8 +593,8 @@ class TtsService : MediaBrowserServiceCompat() {
     /**
      * Publish what plays after this article as the session's queue, so Android
      * Auto's player offers an "Up next" list you can pick from: the rest of the
-     * book, then the rest of the view it was started from, or, with no view,
-     * the inbox after it, the order play-through would take.
+     * book, then the rest of the view it was started from, then the inbox:
+     * the order playing on takes.
      */
     private fun refreshSessionQueue() {
         val current = articleId
@@ -590,15 +631,10 @@ class TtsService : MediaBrowserServiceCompat() {
         val dao = app.database.articleDao()
         val chapters = repo.bookOf(current)?.chapters?.let { it.drop(it.indexOf(current) + 1) }.orEmpty()
         val i = repo.queueIndexOf(view, current)
-        val rest = if (i >= 0) view.drop(i + 1).take(QUEUE_LIMIT) else {
-            val podcasts = com.readlater.app.BuildConfig.PODCAST_APP
+        var rest = if (i >= 0) view.drop(i + 1).take(QUEUE_LIMIT) else emptyList()
+        if (rest.size < QUEUE_LIMIT) {
             val cur = dao.listingsByIds(listOf(current)).firstOrNull() ?: return emptyList()
-            dao.inboxOnce()
-                .filter { it.isPodcast() == podcasts }
-                .filter { it.savedAt < cur.savedAt || (it.savedAt == cur.savedAt && it.id > cur.id) }
-                .sortedWith(compareByDescending<com.readlater.app.data.ArticleEntity> { it.savedAt }.thenBy { it.id })
-                .take(QUEUE_LIMIT)
-                .map { it.id }
+            rest = rest + repo.inboxAfter(cur)
         }
         val ids = (listOf(current) + chapters + rest).distinct().take(QUEUE_LIMIT)
         val byId = dao.listingsByIds(ids).associateBy { it.id }
@@ -1330,6 +1366,7 @@ class TtsService : MediaBrowserServiceCompat() {
         // live session (or a natural completion) rolls straight into it.
         scope.launch {
             val current = withContext(Dispatchers.IO) { app.database.articleDao().getById(id) } ?: return@launch
+            app.repository.markHeard(id)
             val next = app.repository.nextAfterInView(current)
             if (!current.archived) app.repository.toggleArchive(current)
             Toast.makeText(this@TtsService, "Archived", Toast.LENGTH_SHORT).show()
@@ -1352,9 +1389,10 @@ class TtsService : MediaBrowserServiceCompat() {
         }
     }
 
-    /** An article finished playing on its own. In auto-advance ("binge") mode,
-     *  archive it and roll on to the next inbox article; otherwise reset to the
-     *  top and stop. This is the single choke point every completion path uses. */
+    /** An article finished playing on its own: roll on to the next, archiving
+     *  this one in auto-advance ("binge") mode and otherwise just resetting it
+     *  to the top. Sleep mode stops instead, except within a book. This is the
+     *  single choke point every completion path uses. */
     private fun handleArticleComplete() {
         if (podcastFile != null) {
             // Listened to the end: the episode's audio is done with (tens of
@@ -1365,32 +1403,42 @@ class TtsService : MediaBrowserServiceCompat() {
         if (autoAdvance) {
             logDbg("auto-advance: article complete → chime & next")
             playChime() // gentle hand-off cue; only on natural completion in queue mode
-            handleArchiveAndNext() // keeps autoAdvance on; stops if the inbox is empty
+            handleArchiveAndNext() // keeps autoAdvance on; stops only when nothing is left
         } else {
             currentIndex = 0
-            // A chapter of a book runs on into the next chapter (without
-            // archiving anything — that stays the play-through mode's job).
+            // Nothing is archived here: that stays the play-through mode's job.
             val finished = articleId
-            if (finished != null && app.repository.bookOf(finished)?.chapterAfter(finished) != null) {
-                logDbg("chapter complete → next chapter")
-                playChime()
-                app.repository.saveTtsPosition(finished, 0) // as a stop would
-                scope.launch {
-                    val next = app.repository.nextChapter(finished)
-                    if (next != null) {
-                        handlePlay(
-                            Intent(this@TtsService, TtsService::class.java)
-                                .setAction(ACTION_PLAY)
-                                .putExtra(EXTRA_ARTICLE_ID, next.id)
-                                // -1: pick up where you left off, like pressing play on it
-                                .putExtra(EXTRA_START_PARAGRAPH, -1)
-                        )
-                    } else {
-                        handleStop() // its body couldn't be had (offline)
-                    }
-                }
-            } else {
+            val sleeping = rateOverride > 0f
+            if (finished == null ||
+                (sleeping && app.repository.bookOf(finished)?.chapterAfter(finished) == null)
+            ) {
                 handleStop()
+                return
+            }
+            logDbg("article complete → next")
+            playChime()
+            app.repository.markHeard(finished)
+            app.repository.saveTtsPosition(finished, 0) // as a stop would
+            scope.launch {
+                val current = withContext(Dispatchers.IO) { app.database.articleDao().getById(finished) }
+                val next = when {
+                    sleeping -> app.repository.nextChapter(finished)
+                    current != null -> app.repository.nextAfterInView(current)
+                    else -> null
+                }
+                // Stopped, paused or sent elsewhere while that was looked up.
+                if (articleId != finished || !isPlaying) return@launch
+                if (next != null) {
+                    handlePlay(
+                        Intent(this@TtsService, TtsService::class.java)
+                            .setAction(ACTION_PLAY)
+                            .putExtra(EXTRA_ARTICLE_ID, next.id)
+                            // -1: pick up where you left off, like pressing play on it
+                            .putExtra(EXTRA_START_PARAGRAPH, -1)
+                    )
+                } else {
+                    handleStop() // nothing else to play
+                }
             }
         }
     }
@@ -3676,6 +3724,7 @@ class TtsService : MediaBrowserServiceCompat() {
             )
         if (articleId != null) {
             builder.addCustomAction(CUSTOM_ARCHIVE_NEXT, "Archive & next", R.drawable.ic_archive_next)
+            builder.addCustomAction(CUSTOM_RANDOM, "Play something random", R.drawable.ic_shuffle)
         }
         // The playing article heads the queue.
         if (articleId != null && sessionQueueIds.firstOrNull() == articleId) {

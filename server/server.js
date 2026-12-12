@@ -53,9 +53,12 @@ const SOURCE_CAP = 3 * 1024 * 1024;
 // A book is a few MB; this leaves room for one that is unusually image-heavy
 // without letting an upload take the process down.
 const IMPORT_MAX_BYTES = 50 * 1024 * 1024;
-// Audio gets more room: a two-hour podcast at 96 kbps is ~85 MB. Kept in
-// memory only long enough to hash and spool to disk for the transcriber.
-const AUDIO_IMPORT_MAX_BYTES = 100 * 1024 * 1024;
+// A document sent to /import/file, whose kind isn't known until it is here.
+const SNIFFED_DOC_MAX_BYTES = 100 * 1024 * 1024;
+// Audio gets more room: a three-hour podcast at 128 kbps is ~165 MB. Always
+// streamed to disk and read from there, never held in memory.
+// ShareUploadService.MAX_AUDIO_BYTES in the Android app matches this.
+const AUDIO_IMPORT_MAX_BYTES = 200 * 1024 * 1024;
 
 /**
  * Which document format an uploaded buffer holds, from its bytes rather than
@@ -227,6 +230,9 @@ const sttQueued = new Set();
 const sttPending = [];
 let sttRunning = false;
 const sttSpoolFile = (articleId) => path.join(DATA_DIR, `stt-upload-${articleId}`);
+// Where audio lands while it arrives, before it has an article; renamed to its
+// sttSpoolFile after. Same prefix, so a crash's leftovers are swept below too.
+const incomingFile = () => path.join(DATA_DIR, `stt-upload-in-${newId()}`);
 // Leftover spools from a crash mid-transcription: their jobs died with the
 // process, so the files are just disk usage now.
 for (const f of fs.readdirSync(DATA_DIR)) {
@@ -238,19 +244,21 @@ for (const f of fs.readdirSync(DATA_DIR)) {
  * player (same content-hash url, same transcription queue), plus the enclosure
  * url so the app can download the audio and play it.
  *
+ * [audio] is the download ({file, size, hash}); the file is moved or removed.
  * Returns the article, or null when this audio is already here.
  */
-async function saveFeedEpisode({ feed, item, buf, picked = false }) {
-  const artUrl = 'audio:' + crypto.createHash('sha256').update(buf).digest('hex').slice(0, 24);
+async function saveFeedEpisode({ feed, item, audio, picked = false }) {
+  const artUrl = 'audio:' + audio.hash.slice(0, 24);
   let a = store.articleByUrl(feed.userId, artUrl);
   if (a) {
     // The same audio under a second guid, or a feed re-publishing an item.
     store.setArticleAudioUrl(a.id, item.url, item.durationS);
     store.markFeedItemSeen(feed.id, item.guid, a.id);
+    try { fs.unlinkSync(audio.file); } catch {}
     return null;
   }
   const id = newId();
-  fs.writeFileSync(sttSpoolFile(id), buf);
+  fs.renameSync(audio.file, sttSpoolFile(id));
   // The feed names the episode and the show; embedded tags are the fallback,
   // not the other way round — a publisher's RSS is better curated than its ID3.
   const tags = transcribe.audioMeta('', await transcribe.probeTags(sttSpoolFile(id)));
@@ -274,8 +282,8 @@ async function saveFeedEpisode({ feed, item, buf, picked = false }) {
   store.insertArticle(a);
   store.setArticleAudioUrl(id, item.url, item.durationS);
   store.markFeedItemSeen(feed.id, item.guid, id);
-  keepEpisode(id, item.url, buf);
-  console.log(`article saved [podcast-feed] "${a.title}" from ${a.siteName} (${buf.length} bytes, transcribing)`);
+  keepEpisode(id, item.url, sttSpoolFile(id));
+  console.log(`article saved [podcast-feed] "${a.title}" from ${a.siteName} (${audio.size} bytes, transcribing)`);
   enqueueTranscription(id, feed.userId, `${a.title}.mp3`);
   return a;
 }
@@ -404,19 +412,22 @@ const episodeFile = (id) => {
   return f ? path.join(EPISODE_DIR, f.name) : '';
 };
 
-function keepEpisode(id, enclosureUrl, buf) {
+/** Keep the audio in [file] for the phone: a second name for the same bytes
+ *  (both are on the data volume), so nothing is copied, and it outlives the
+ *  transcriber removing its own. */
+function keepEpisode(id, enclosureUrl, file) {
   try {
     sweepEpisodes();
     let free = Infinity;
     try { const s = fs.statfsSync(EPISODE_DIR); free = s.bavail * s.bsize; } catch {}
-    if (free - buf.length < EPISODE_MIN_FREE_BYTES) {
+    if (free < EPISODE_MIN_FREE_BYTES) { // the file is already counted: it is on this disk
       console.log(`episode ${id} not kept: ${Math.round(free / 1024 / 1024)}MB free`);
       return;
     }
     let ext = 'mp3';
     try { ext = (new URL(enclosureUrl).pathname.match(/\.(\w{2,4})$/) || [])[1]?.toLowerCase() || 'mp3'; } catch {}
     if (!EPISODE_TYPES[ext]) ext = 'mp3';
-    fs.writeFileSync(path.join(EPISODE_DIR, `${id}.${ext}`), buf);
+    fs.linkSync(file, path.join(EPISODE_DIR, `${id}.${ext}`));
     sweepEpisodes(); // may drop the oldest to stay under the cap
   } catch (e) {
     console.error(`episode ${id} not kept: ${e.message}`);
@@ -476,7 +487,7 @@ async function pumpStt() {
     try {
       const a = store.getArticle(job.articleId, job.userId);
       if (a) {
-        const r = await transcribe.transcribeToArticle(fs.readFileSync(spool), job.filename);
+        const r = await transcribe.transcribeToArticle(spool, job.filename);
         // No filename or tag named the episode: let the transcript name it.
         const title = a.title === transcribe.PLACEHOLDER_TITLE
           ? (await require('./llm').titleForTranscript(r.textContent)) || a.title
@@ -1053,6 +1064,17 @@ function readBodyBuffer(req, limit) {
     req.on('end', () => resolve(Buffer.concat(chunks)));
     req.on('error', reject);
   });
+}
+
+/** The first [n] bytes of a file — enough to tell audio from the rest. */
+function readHead(file, n) {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const head = Buffer.alloc(n);
+    return head.subarray(0, fs.readSync(fd, head, 0, n, 0));
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 /** Parses a JSON or application/x-www-form-urlencoded body into a plain object. */
@@ -1799,21 +1821,21 @@ const server = http.createServer(async (req, res) => {
         store.clearPendingFeedItem(feed.id, item.guid);
         return json(res, 200, { ok: true });
       }
-      let buf;
+      let audio;
       try {
-        buf = await feeds.fetchEpisode(item.url, AUDIO_IMPORT_MAX_BYTES);
+        audio = await feeds.fetchEpisode(item.url, AUDIO_IMPORT_MAX_BYTES, incomingFile());
       } catch (e) {
         // Left waiting: a host that is down now may not be later.
         return json(res, 502, { error: `could not download that episode: ${e.message}` });
       }
-      const a = await saveFeedEpisode({ feed: { ...feed, imageUrl: feed.imageUrl || '' }, item, buf, picked: true });
+      const a = await saveFeedEpisode({ feed: { ...feed, imageUrl: feed.imageUrl || '' }, item, audio, picked: true });
       store.clearPendingFeedItem(feed.id, item.guid);
       return json(res, 200, { ok: true, articleId: a ? a.id : null, alreadyHere: !a });
     }
     // POST /api/feeds/check — check every feed now rather than at the next poll.
     if (req.method === 'POST' && parts[1] === 'feeds' && parts[2] === 'check' && parts.length === 3) {
       const taken = await feeds.pollOnce({
-        store, onEpisode: saveFeedEpisode, maxBytes: AUDIO_IMPORT_MAX_BYTES,
+        store, onEpisode: saveFeedEpisode, tempFile: incomingFile, maxBytes: AUDIO_IMPORT_MAX_BYTES,
       });
       return json(res, 200, { ok: true, episodes: taken });
     }
@@ -2197,9 +2219,27 @@ const server = http.createServer(async (req, res) => {
     // is a "Transcribing…" stub that fills in when the transcript lands.
     if (req.method === 'POST' && parts[1] === 'import' && parts.length === 3
         && ['pdf', 'epub', 'mobi', 'file', 'audio'].includes(parts[2])) {
-      const buf = await readBodyBuffer(req,
-        ['pdf', 'epub', 'mobi'].includes(parts[2]) ? IMPORT_MAX_BYTES : AUDIO_IMPORT_MAX_BYTES);
-      const kind = sniffDocument(buf);
+      // What may be audio goes to disk as it arrives; only a document is then
+      // read into memory, which its parser needs.
+      let buf = null;
+      let audio = null;
+      if (['file', 'audio'].includes(parts[2])) {
+        const file = incomingFile();
+        audio = { file, ...await feeds.spoolStream(req, file, AUDIO_IMPORT_MAX_BYTES) };
+        if (sniffDocument(readHead(file, 64)) !== 'audio') {
+          try {
+            if (audio.size > SNIFFED_DOC_MAX_BYTES) {
+              return json(res, 413, { error: `that file is over the ${SNIFFED_DOC_MAX_BYTES / 1024 / 1024} MB limit` });
+            }
+            buf = fs.readFileSync(file);
+          } finally {
+            try { fs.unlinkSync(file); } catch {}
+          }
+        }
+      } else {
+        buf = await readBodyBuffer(req, IMPORT_MAX_BYTES);
+      }
+      const kind = buf ? sniffDocument(buf) : 'audio';
       if (!kind || (parts[2] !== 'file' && kind !== parts[2])) {
         return json(res, 400, {
           error: parts[2] === 'file' ? 'not a PDF, EPUB, MOBI or audio file' : `not a ${parts[2].toUpperCase()} file`,
@@ -2208,11 +2248,13 @@ const server = http.createServer(async (req, res) => {
       const fallbackName = kind === 'audio' ? 'audio.mp3' : `document.${kind}`;
       const filename = sanitizeString(url.searchParams.get('filename'), 200) || fallbackName;
       if (kind === 'audio') {
+        const discard = () => { try { fs.unlinkSync(audio.file); } catch {} };
         if (!transcribe.enabled()) {
+          discard();
           return json(res, 503, { error: 'transcription is not configured (set TRANSCRIBE_API_KEY or TTS_API_KEY)' });
         }
         // dedupe on content hash, like the other imports
-        const artUrl = 'audio:' + crypto.createHash('sha256').update(buf).digest('hex').slice(0, 24);
+        const artUrl = 'audio:' + audio.hash.slice(0, 24);
         let a = store.articleByUrl(user.id, artUrl);
         // Already transcribed — don't redo it. Unless the transcript predates
         // paragraph timestamps: the app plays the episode in step with those,
@@ -2225,12 +2267,12 @@ const server = http.createServer(async (req, res) => {
           // fresh transcript can word things differently, which would slide
           // every highlight in it.
           const anchored = store.highlightCountForArticle(a.id) > 0;
-          if (timed || anchored) return json(res, 200, pubArticle(a));
+          if (timed || anchored) { discard(); return json(res, 200, pubArticle(a)); }
           console.log(`re-transcribing ${a.id} "${a.title}" — its transcript has no paragraph times`);
         }
         // Spooled before the article exists so its embedded tags can title it.
         const id = a ? a.id : newId();
-        if (!sttQueued.has(id)) fs.writeFileSync(sttSpoolFile(id), buf);
+        if (sttQueued.has(id)) discard(); else fs.renameSync(audio.file, sttSpoolFile(id));
         if (!a) {
           const meta = transcribe.audioMeta(filename, await transcribe.probeTags(sttSpoolFile(id)));
           const imageUrl = await sharedEpisodeArt(req, sttSpoolFile(id), user.id, meta.siteName);
@@ -2248,7 +2290,7 @@ const server = http.createServer(async (req, res) => {
               textContent: '', updatedAt: now,
             };
             store.insertArticle(a);
-            console.log(`article saved [audio] ${filename} as "${a.title}" (${buf.length} bytes, transcribing)`);
+            console.log(`article saved [audio] ${filename} as "${a.title}" (${audio.size} bytes, transcribing)`);
           } else {
             try { fs.unlinkSync(sttSpoolFile(id)); } catch {}
           }
@@ -2778,7 +2820,7 @@ server.listen(PORT, '0.0.0.0', () => {
   if (INBOUND_SECRET) {
     console.log(`Email-to-save enabled${INBOUND_DOMAIN ? ` for @${INBOUND_DOMAIN}` : ''} — webhook at /api/inbound-email`);
   }
-  feeds.start({ store, onEpisode: saveFeedEpisode, maxBytes: AUDIO_IMPORT_MAX_BYTES });
+  feeds.start({ store, onEpisode: saveFeedEpisode, tempFile: incomingFile, maxBytes: AUDIO_IMPORT_MAX_BYTES });
   // Archiving happens on every client; catching up hourly is soon enough.
   sweepEpisodes();
   setInterval(sweepEpisodes, 60 * 60 * 1000).unref();

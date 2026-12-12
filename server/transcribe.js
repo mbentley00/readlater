@@ -1,5 +1,6 @@
 'use strict';
 
+const fs = require('fs');
 const { spawn } = require('child_process');
 
 // Podcast/audio upload → transcript article, via an OpenAI-compatible
@@ -31,26 +32,25 @@ const enabled = () => !!cfg().key;
 
 /** Downmix to 16 kHz mono Opus before uploading. Whisper hears nothing above
  *  16 kHz anyway, and this turns a 60 MB episode into ~10 MB, so the upload to
- *  the API stops being the slow (or failing) part. Falls back to the original
- *  bytes if ffmpeg is missing or can't read the file — the provider decodes
- *  most podcast formats itself. */
-function transcodeForStt(buf) {
+ *  the API stops being the slow (or failing) part. File to file, so a long
+ *  episode never sits in memory. Returns the file to send: [out], or the
+ *  original if ffmpeg is missing or can't read it — the provider decodes most
+ *  podcast formats itself. */
+function transcodeForStt(file, out) {
   return new Promise((resolve) => {
     const ff = spawn('ffmpeg', [
-      '-hide_banner', '-loglevel', 'error',
-      '-i', 'pipe:0', '-vn', '-ac', '1', '-ar', '16000',
-      '-c:a', 'libopus', '-b:a', '24k', '-f', 'ogg', 'pipe:1',
+      '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
+      '-i', file, '-vn', '-ac', '1', '-ar', '16000',
+      '-c:a', 'libopus', '-b:a', '24k', '-f', 'ogg', out,
     ]);
-    const out = [];
-    ff.stdout.on('data', (c) => out.push(c));
-    ff.stderr.resume(); // keep the pipe drained
-    ff.on('error', () => resolve(buf)); // ffmpeg not installed → passthrough
+    ff.stdout.resume();
+    ff.stderr.resume(); // keep the pipes drained
+    ff.on('error', () => resolve(file)); // ffmpeg not installed → passthrough
     ff.on('close', (code) => {
-      const ogg = Buffer.concat(out);
-      resolve(code === 0 && ogg.length > 0 ? ogg : buf);
+      let size = 0;
+      try { size = fs.statSync(out).size; } catch {}
+      resolve(code === 0 && size > 0 ? out : file);
     });
-    ff.stdin.on('error', () => {}); // EPIPE when ffmpeg bails early
-    ff.stdin.end(buf);
   });
 }
 
@@ -438,29 +438,41 @@ async function restructureTranscriptHtml(html, durationS) {
  *  grouping, just without pauses to go on. */
 const textToParagraphs = (text) => segmentsToParagraphs([{ text }]);
 
+/** Send the audio in [file] to the provider; returns its JSON reply. */
+async function requestTranscript(c, file, filename) {
+  const ogg = `${file}.ogg`;
+  try {
+    const audio = await transcodeForStt(file, ogg);
+    const original = audio === file;
+    const form = new FormData();
+    form.append('model', c.model);
+    form.append('response_format', 'verbose_json'); // segments carry the timestamps paragraphing needs
+    form.append('file',
+      // Read from disk as it is sent, not loaded first.
+      await fs.openAsBlob(audio, { type: original ? 'application/octet-stream' : 'audio/ogg' }),
+      original ? (filename || 'audio.mp3') : 'audio.ogg');
+    const resp = await fetch(c.url, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${c.key}` },
+      body: form,
+    });
+    if (!resp.ok) {
+      throw new Error(`transcription api ${resp.status}: ${(await resp.text()).slice(0, 200)}`);
+    }
+    return await resp.json();
+  } finally {
+    try { fs.unlinkSync(ogg); } catch {}
+  }
+}
+
 /**
- * Transcribe an uploaded audio file and shape it like the other importers:
+ * Transcribe the audio file at [file] and shape it like the other importers:
  * returns { html, textContent, durationS }. Throws on API failure or silence.
  */
-async function transcribeToArticle(buf, filename) {
+async function transcribeToArticle(file, filename) {
   const c = cfg();
   if (!c.key) throw new Error('transcription is not configured');
-  const audio = await transcodeForStt(buf);
-  const form = new FormData();
-  form.append('model', c.model);
-  form.append('response_format', 'verbose_json'); // segments carry the timestamps paragraphing needs
-  form.append('file',
-    new Blob([audio], { type: audio === buf ? 'application/octet-stream' : 'audio/ogg' }),
-    audio === buf ? (filename || 'audio.mp3') : 'audio.ogg');
-  const resp = await fetch(c.url, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${c.key}` },
-    body: form,
-  });
-  if (!resp.ok) {
-    throw new Error(`transcription api ${resp.status}: ${(await resp.text()).slice(0, 200)}`);
-  }
-  const data = await resp.json();
+  const data = await requestTranscript(c, file, filename);
   const durationS = typeof data.duration === 'number' ? data.duration : null;
   const sentences = segmentsToSentences(Array.isArray(data.segments) && data.segments.length
     ? data.segments : [{ text: data.text }]);
