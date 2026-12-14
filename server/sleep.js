@@ -6,8 +6,9 @@
  * (POST /api/sleep/save) — straight into the archive, so a night's listening
  * never clutters the inbox.
  *
- *   historylink — HistoryLink.org essays (/File/<n>). Most are short timeline
- *                 entries, so random ids are probed until a long one turns up;
+ *   historylink — HistoryLink.org essays (/File/<n>), from a random page of its
+ *                 search listing, which leaves out the short timeline entries.
+ *                 About half are long enough; the rest are passed over, and
  *                 long ones found along the way are remembered for later.
  *   cambridge   — Cambridge Core open-access history journal articles, from
  *                 a random page of the open-access listing. Nearly all long.
@@ -25,7 +26,6 @@ const SOURCES = {
   cambridge: { label: 'Cambridge', minWords: 3000 },
 };
 
-const DAY = 24 * 60 * 60 * 1000;
 const countWords = (s) => { const t = String(s || '').trim(); return t ? t.split(/\s+/).length : 0; };
 const htmlText = (html) => String(html || '')
   .replace(/<(script|style|noscript|svg)\b[\s\S]*?<\/\1\s*>/gi, ' ')
@@ -47,18 +47,23 @@ function remember(art) {
 
 // ---------------------------------------------------------------- HistoryLink
 
-let hlMaxId = 0;
-let hlMaxIdAt = 0;
-/** Long essays seen while probing — later picks start here. */
+/** Pages in the essay listing; corrected from each listing page read. */
+let hlPages = 151;
+/** Long essays seen while looking — later picks start here. */
 const hlLong = new Set();
 
-async function historyLinkMaxId(fetchPage) {
-  if (hlMaxId && Date.now() - hlMaxIdAt < DAY) return hlMaxId;
-  const r = await fetchPage(HISTORYLINK + '/');
-  const ids = r.ok ? [...r.html.matchAll(/\/File\/(\d+)/g)].map((m) => +m[1]) : [];
-  hlMaxId = ids.length ? Math.max(...ids) : (hlMaxId || 23600);
-  hlMaxIdAt = Date.now();
-  return hlMaxId;
+/** Essay urls on one page of the listing. Random /File/ ids don't work for
+ *  this: ids 11200–20000 were never used, and unused ids answer 200 with the
+ *  home page, so only one in twenty is a long essay. */
+async function historyLinkListing(fetchPage, page) {
+  const r = await fetchPage(`${HISTORYLINK}/Search/Results?ResultsPage=${page}&PageSize=24`);
+  if (!r.ok) throw new Error(`HistoryLink listing: HTTP ${r.status}`);
+  // Only the results — the menus and footer link to /File/ pages too.
+  const results = (r.html.match(/<section class="results[\s\S]*?<\/section>/i) || [''])[0];
+  const links = [...new Set([...results.matchAll(/\/File\/(\d+)/g)].map((m) => `${HISTORYLINK}/File/${m[1]}`))];
+  const pages = [...results.matchAll(/ResultsPage=(\d+)/g)].map((m) => +m[1]);
+  if (links.length && pages.length) hlPages = Math.max(page, ...pages);
+  return links;
 }
 
 /** HistoryLink's page with the header (title, byline, essay number), the
@@ -71,8 +76,8 @@ function historyLinkArticle(url, pageHtml) {
   html = html.replace(/<header id="article-header">[\s\S]*?<\/header>/i, '');
   const tail = html.search(/<hr>\s*<h6>/i);
   if (tail > 0) html = html.slice(0, tail);
-  // Things like "HistoryLink.org's Timeline Library" or a 404 page.
-  if (/^(Page Not Found|Error)/i.test(r.title || '')) return null;
+  // A 404 page, or the home page (what an unused id gets).
+  if (/^(Page Not Found|Error|The Free Online Encyclopedia)/i.test(r.title || '')) return null;
   const text = htmlText(html);
   return {
     url,
@@ -94,19 +99,21 @@ async function historyLinkCandidate(fetchPage, exclude) {
     const art = extracted.get(url) || await fetchHistoryLink(fetchPage, url);
     if (art) return art;
   }
-  const maxId = await historyLinkMaxId(fetchPage);
-  // Probe a few at a time: roughly one essay in four is long enough.
+  let failure = null;
   for (let round = 0; round < 5; round++) {
+    let links;
+    try {
+      links = await historyLinkListing(fetchPage, randInt(1, hlPages));
+    } catch (e) { failure = e; continue; }
+    links = links.filter((u) => !exclude.has(u));
     const urls = [];
-    while (urls.length < 4) {
-      const u = `${HISTORYLINK}/File/${randInt(1000, maxId)}`;
-      if (!exclude.has(u) && !urls.includes(u)) urls.push(u);
-    }
+    while (urls.length < 4 && links.length) urls.push(links.splice(randInt(0, links.length - 1), 1)[0]);
     const arts = (await Promise.all(urls.map((u) => fetchHistoryLink(fetchPage, u).catch(() => null))))
       .filter(Boolean);
     const long = arts.filter((a) => a.wordCount >= SOURCES.historylink.minWords);
     if (long.length) return long[0];
   }
+  if (!known.length && failure) throw failure;
   return known.length ? fetchHistoryLink(fetchPage, pick(known)) : null;
 }
 
@@ -124,18 +131,19 @@ async function fetchHistoryLink(fetchPage, url) {
 
 // ---------------------------------------------------------------- Cambridge
 
-let camPages = 0;
-let camPagesAt = 0;
+/** Pages in the listing; corrected from each listing page read. */
+let camPages = 452;
 
 async function cambridgeListing(fetchPage, page) {
   const r = await fetchPage(page > 1 ? `${CAMBRIDGE_LISTING}&pageNum=${page}` : CAMBRIDGE_LISTING);
   if (!r.ok) throw new Error(`Cambridge listing: HTTP ${r.status}`);
-  if (page === 1 || !camPages) {
-    const pages = [...r.html.matchAll(/pageNum=(\d+)/g)].map((m) => +m[1]);
-    if (pages.length) { camPages = Math.max(...pages); camPagesAt = Date.now(); }
-  }
-  return [...new Set([...r.html.matchAll(/href="(\/core\/journals\/[^"\/]+\/article\/[^"]+)"/g)]
+  const links = [...new Set([...r.html.matchAll(/href="(\/core\/journals\/[^"\/]+\/article\/[^"]+)"/g)]
     .map((m) => 'https://www.cambridge.org' + m[1].replace(/&amp;/g, '&')))];
+  const pages = [...r.html.matchAll(/pageNum=(\d+)/g)].map((m) => +m[1]);
+  // Past the end there are no articles, and the page links are made up.
+  if (links.length && pages.length) camPages = Math.max(page, ...pages);
+  else if (!links.length) camPages = Math.max(1, Math.min(camPages, page - 1));
+  return links;
 }
 
 function cambridgeArticle(url, pageHtml) {
@@ -159,10 +167,15 @@ function cambridgeArticle(url, pageHtml) {
 }
 
 async function cambridgeCandidate(fetchPage, exclude) {
-  if (!camPages || Date.now() - camPagesAt > DAY) await cambridgeListing(fetchPage, 1);
-  for (let attempt = 0; attempt < 4; attempt++) {
-    const links = (await cambridgeListing(fetchPage, randInt(1, Math.max(1, camPages))))
-      .filter((u) => !exclude.has(u));
+  let failure = null;
+  for (let attempt = 0; attempt < 6; attempt++) {
+    // Any one listing page can be broken at Cambridge's end (in December 2026
+    // pages 1 and 2 answered 500 while the rest worked), so try another.
+    let links;
+    try {
+      links = await cambridgeListing(fetchPage, randInt(1, camPages));
+    } catch (e) { failure = e; continue; }
+    links = links.filter((u) => !exclude.has(u));
     if (!links.length) continue;
     const url = pick(links);
     const cached = extracted.get(url);
@@ -172,6 +185,7 @@ async function cambridgeCandidate(fetchPage, exclude) {
     const art = cambridgeArticle(url, r.html);
     if (art && art.wordCount >= SOURCES.cambridge.minWords) { remember(art); return art; }
   }
+  if (failure) throw failure;
   return null;
 }
 
