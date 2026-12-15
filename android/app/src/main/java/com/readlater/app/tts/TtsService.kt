@@ -818,6 +818,9 @@ class TtsService : MediaBrowserServiceCompat() {
         val requestedId = intent.getStringExtra(EXTRA_ARTICLE_ID) ?: articleId
         val startParagraph = intent.getIntExtra(EXTRA_START_PARAGRAPH, -1)
         val startPaused = intent.getBooleanExtra(EXTRA_START_PAUSED, false)
+        // Nothing loaded: Android closed the player (or the process) since the
+        // last listen, so the in-memory queue mode is gone with it.
+        val freshService = articleId == null
         pendingStart = false
         logDbg("PLAY requested article=$requestedId start=$startParagraph${if (startPaused) " (paused)" else ""}")
         if (requestedId == null) {
@@ -844,6 +847,12 @@ class TtsService : MediaBrowserServiceCompat() {
             // it's running under, so absence means "leave autoAdvance unchanged".
             if (intent.hasExtra(EXTRA_AUTO_ADVANCE)) {
                 autoAdvance = intent.getBooleanExtra(EXTRA_AUTO_ADVANCE, false)
+            } else if (freshService && article.id == app.settings.resumeArticleId) {
+                // Picking the same listen back up after Android stopped it (the
+                // reader's play button, the resume prompt, the car's Recent):
+                // carry on in the mode it was in, as a headset Play does.
+                autoAdvance = app.settings.resumeAutoAdvance
+                logDbg("resuming after a stop → play-through ${if (autoAdvance) "on" else "off"}")
             }
             // Sleep mode's speed: set by its PLAY; a reader-started listen
             // (which always states its queue mode) goes back to the settings.
@@ -1513,6 +1522,10 @@ class TtsService : MediaBrowserServiceCompat() {
     private fun handleToggleAutoAdvance() {
         if (com.readlater.app.BuildConfig.PODCAST_APP) return // always on there
         autoAdvance = !autoAdvance
+        // Kept for a resume after Android closes the player, like a PLAY's mode.
+        if (articleId != null && articleId == app.settings.resumeArticleId) {
+            app.settings.resumeAutoAdvance = autoAdvance
+        }
         Toast.makeText(
             this,
             if (autoAdvance) "Auto-advance on — archives & plays the next when each finishes"

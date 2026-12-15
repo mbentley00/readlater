@@ -21,8 +21,8 @@ android {
         applicationId = "com.readlater.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 109
-        versionName = "5.68"
+        versionCode = 110
+        versionName = "5.69"
     }
 
     // Two apps from one codebase, signed with the same key and signed in to the
