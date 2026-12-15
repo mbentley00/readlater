@@ -124,7 +124,6 @@ class TtsService : MediaBrowserServiceCompat() {
         private const val CHANNEL_ID = "tts_playback"
         private const val NOTIFICATION_ID = 1001
 
-        /** How far a triple headset tap skips ahead in a podcast episode. */
         /** A paragraph past both of these is "long": a highlight gesture takes
          *  a few sentences of it rather than the whole thing. */
         private const val LONG_PARAGRAPH_CHARS = 700
@@ -148,6 +147,7 @@ class TtsService : MediaBrowserServiceCompat() {
             return text.substring(sentences[from].first, sentences[to].last + 1).trim()
         }
 
+        /** How far a triple headset tap skips ahead in a podcast episode. */
         private const val PODCAST_SKIP_MS = 60_000
         private const val BROWSE_ROOT = "__root__"
         private const val BROWSE_RECENT = "__recent__"

@@ -12,7 +12,9 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.AnnotatedString
@@ -1001,11 +1003,14 @@ fun ReaderScreen(
                             searchQuery = if (searchActive) searchQuery.trim() else "",
                             isSpoken = isTtsThisArticle && ttsState.paragraphIndex == index,
                             selRange = wordSel?.takeIf { it.block == index }?.let { it.start until it.end },
-                            // Double-tap highlights the whole paragraph.
-                            onDoubleTap = { text ->
+                            // Double-tap highlights the paragraph, or, in a long one, the
+                            // sentences around the tap; triple-tap the whole paragraph.
+                            onHighlight = { text, partial ->
                                 wordSel = null
                                 repo.addHighlight(articleId, text, null, index)
-                                scope.launch { snackbarHostState.showSnackbar("Highlighted") }
+                                scope.launch {
+                                    snackbarHostState.showSnackbar(if (partial) "Passage highlighted" else "Highlighted")
+                                }
                             },
                             // Press-hold-drag builds a word-level selection.
                             onWordSelect = { s, e, sel -> wordSel = WordSelection(index, s, e, sel) },
@@ -1390,7 +1395,7 @@ private fun BlockItem(
     searchQuery: String,
     isSpoken: Boolean,
     selRange: IntRange?,
-    onDoubleTap: (String) -> Unit,
+    onHighlight: (text: String, partial: Boolean) -> Unit,
     onWordSelect: (start: Int, end: Int, selected: String) -> Unit,
     onTap: () -> Unit
 ) {
@@ -1440,7 +1445,7 @@ private fun BlockItem(
             searchQuery = searchQuery,
             isSpoken = isSpoken,
             selRange = selRange,
-            onDoubleTap = onDoubleTap,
+            onHighlight = onHighlight,
             onWordSelect = onWordSelect,
             onTap = onTap
         )
@@ -1455,7 +1460,7 @@ private fun BlockItem(
                 searchQuery = searchQuery,
                 isSpoken = isSpoken,
                 selRange = selRange,
-                onDoubleTap = onDoubleTap,
+                onHighlight = onHighlight,
                 onWordSelect = onWordSelect,
                 onTap = onTap
             )
@@ -1468,7 +1473,7 @@ private fun BlockItem(
             searchQuery = searchQuery,
             isSpoken = isSpoken,
             selRange = selRange,
-            onDoubleTap = onDoubleTap,
+            onHighlight = onHighlight,
             onWordSelect = onWordSelect,
             onTap = onTap
         )
@@ -1497,7 +1502,7 @@ private fun HighlightableText(
     searchQuery: String,
     isSpoken: Boolean,
     selRange: IntRange?,
-    onDoubleTap: (String) -> Unit,
+    onHighlight: (text: String, partial: Boolean) -> Unit,
     onWordSelect: (start: Int, end: Int, selected: String) -> Unit,
     onTap: () -> Unit
 ) {
@@ -1528,11 +1533,37 @@ private fun HighlightableText(
         return if (w.start < w.end) w.start until w.end else null
     }
     val gestures = Modifier
+        // Taps are counted by hand: Compose's detector stops at double. A
+        // double tap waits out the triple-tap window before acting, so a
+        // triple tap never saves the shorter passage first.
         .pointerInput(text) {
-            detectTapGestures(
-                onTap = { onTap() },
-                onDoubleTap = { onDoubleTap(text) } // whole-paragraph highlight
-            )
+            awaitEachGesture {
+                val down = awaitFirstDown()
+                val firstUp = waitForUpOrCancellation() ?: return@awaitEachGesture
+                // A long press belongs to the drag-select below, not to taps.
+                if (firstUp.uptimeMillis - down.uptimeMillis > viewConfiguration.longPressTimeoutMillis) {
+                    return@awaitEachGesture
+                }
+                var taps = 1
+                while (taps < 3) {
+                    withTimeoutOrNull(viewConfiguration.doubleTapTimeoutMillis) {
+                        awaitFirstDown()
+                    } ?: break
+                    waitForUpOrCancellation() ?: return@awaitEachGesture // became a scroll
+                    taps++
+                }
+                when (taps) {
+                    1 -> onTap()
+                    2 -> {
+                        // Same rule as the earbud double tap: a long paragraph
+                        // gives the tapped sentence, two before and one after.
+                        val at = layout?.getOffsetForPosition(down.position)?.coerceIn(0, text.length)
+                        val part = TtsService.sentenceWindow(text, at)
+                        onHighlight(part, part.length < text.trim().length)
+                    }
+                    else -> onHighlight(text.trim(), false)
+                }
+            }
         }
         // Press and hold, then drag across words to select a span. The word
         // under the initial press is the anchor; dragging grows or shrinks the
