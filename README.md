@@ -64,6 +64,14 @@ dropped, since articles store text rather than assets. Books with DRM cannot be
 read (nothing here breaks it); neither can PDFs that are page scans with no text
 layer, and both say so instead of importing an empty article.
 
+A PDF is reduced to its running text: page numbers, running heads and feet,
+download stamps ("Downloaded from…", "This content downloaded from…"), text up
+the margin, download-site cover sheets, footnotes and trailing endnotes are left
+out, and sentences cut by a page break are joined again. Heads, feet and stamps
+are mostly recognised by recurring from page to page, so a one-page PDF may keep
+an unusual one. PDFs imported before this improved can be imported again to clean
+them up; highlights and your place are carried over.
+
 Re-importing a file you already have updates that article in place rather than
 making a second copy — the identity is the file's content hash, so a renamed
 copy of the same book is still the same book.

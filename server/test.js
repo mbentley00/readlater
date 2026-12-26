@@ -2600,6 +2600,64 @@ function testPdfPageFurniture() {
   console.log('PDF page furniture ✔');
 }
 
+/** Page furniture found by where it stands on the page and how it behaves from
+ *  one page to the next (dropFurniture), before paragraphs are built. */
+function testPdfPageLayout() {
+  const { pagesToParagraphs, uprightRuns } = require('./pdf');
+  const L = (text, y, size = 11, x = 60) => ({ text, y, x, end: x + (text.length > 40 ? 310 : text.length * 5), height: size, size, textSize: size });
+  const page = (...lines) => ({ lines, bottom: 0, top: 648 });
+  const WORDS = ['', 'Ada', 'Bertrand', 'Clementine', 'Dmitri', 'Eleanora', 'Fitz', 'Guinevere', 'Hal'];
+  const body = (n, last = `and page ${n} ends its last sentence properly right here.`) => [
+    L(`${WORDS[n]} opens the page with a full line of ordinary text that`, 568),
+    L(`goes on for a second line of the same length on ${WORDS[n]} and`, 554),
+    L('then a third one, so there is a body column to be measured,', 540),
+    L(last, 526)];
+  const stamp = (n) => L(`Accessed from https://library.example.edu/x?p=${n} by a reader`, 6, 6, 3);
+  const text = (pages) => pagesToParagraphs(pages).join('\n');
+
+  // heads that alternate, a chapter title drawn last, folio at the foot of
+  // the first page, a stamp nobody has a pattern for
+  let out = pagesToParagraphs([
+    page(...body(1), L('17', 30, 9, 200), L('A Chapter Title', 600, 16), stamp(1)),
+    page(L('18 Chapter 1', 605, 9), ...body(2, 'and this one runs over the end of the page because the'), stamp(2)),
+    page(L('A Chapter Title 19', 605, 9), L('sentence was too long to fit in the space that was left for it.', 568), ...body(3).slice(1), stamp(3)),
+    page(L('20 Chapter 1', 605, 9), ...body(4), stamp(4)),
+    page(L('A Chapter Title 21', 605, 9), ...body(5), stamp(5)),
+  ]);
+  assert.strictEqual(out[0], 'A Chapter Title', 'title drawn last is read first');
+  assert.ok(!/Accessed from|Chapter 1|Title \d|\b(?:17|18|19|20|21)\b/.test(out.join('\n')), 'heads, folios and stamps gone');
+  assert.ok(out.some((p) => p.includes('because the sentence was too long')), 'sentence rejoined over the page break');
+  for (let n = 1; n <= 5; n++) if (n !== 3) assert.ok(out.some((p) => p.includes(`${WORDS[n]} opens`)), `page ${n} text kept`);
+
+  // things that only look like furniture: numbered items opening each page, a
+  // label that often stands where the text begins
+  const items = text([1, 2, 3, 4, 5, 6, 7, 8].map((n) => page(
+    n % 2 ? L(`${n}. A question`, 600) : n < 5 ? L('Prompt:', 600) : L(`Some other opening line ${'abcdefgh'[n]}`, 600), ...body(n))));
+  for (const s of ['1. A question', '3. A question', '7. A question']) assert.ok(items.includes(s), `kept: ${s}`);
+  const labels = text([1, 2, 3, 4, 5, 6, 7, 8].map((n) => page(
+    L(n <= 3 ? 'Prompt:' : `Opening line ${'abcdefghi'[n]}`, 600), ...body(n))));
+  assert.strictEqual(labels.match(/Prompt:/g).length, 3, 'recurring label at text height kept');
+
+  // known stamps go even from a single page; sentences like them stay
+  out = text([page(L('This content downloaded from 128.95.104.66 on Tue, 03 Mar 2026 10:00:00 UTC', 20, 8),
+    L('All use subject to https://about.jstor.org/terms', 10, 8), ...body(1),
+    L('Downloaded from the server, the file was then printed.', 300))]);
+  assert.ok(!/jstor|128\.95/.test(out) && out.includes('Downloaded from the server'), 'JSTOR stamp dropped, prose kept');
+
+  // footnotes go; a caption in the same small type stays
+  const noted = text([
+    page(...body(1), L('3', 92, 6), L('A note that would land mid-sentence.', 89, 9, 66)),
+    page(...body(2), L('Figure 2. A caption in small type.', 89, 9))]);
+  assert.ok(!noted.includes('A note that') && noted.includes('Figure 2. A caption'), 'footnote dropped, caption kept');
+
+  // text running up the margin
+  const it = (str, a, b) => ({ str, transform: [a, b, -b, a, 0, 0] });
+  assert.deepStrictEqual(uprightRuns([it('Body text of the page', 10, 0), it('arXiv:2303.12712v5', 0, 20)]).map((i) => i.str),
+    ['Body text of the page'], 'sideways stamp dropped');
+  assert.strictEqual(uprightRuns([it('A whole table on its side', 0, 10), it('12', 9, 0)]).length, 2, 'sideways page kept');
+  console.log('PDF heads, feet, stamps and footnotes by position ✔');
+}
+
 function testRepeatedBlocks() {
   const { applyRepeatedBlocks } = require('./skip');
   const cap = 'Caffé Toscana on 42nd Street is operating out of a sidewalk newsstand. <span>Photo: Anne Kadet</span>';
@@ -3238,6 +3296,7 @@ testYouTube();
 testRepeatedBlocks();
 testPdfRunJoining();
 testPdfPageFurniture();
+testPdfPageLayout();
 testEconomistEndMark();
 testNewYorkerCartoons();
 testChunkedBodyMerge();
