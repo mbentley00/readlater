@@ -793,6 +793,7 @@ async function main() {
     // falls back to readParagraph), so the reader counts blocks as the app does
     // and PATCHes the position — but only after the reader has moved.
     assert.ok(/const READ_AT = \d+;/.test(html), 'reader knows the saved reading position');
+    assert.ok(/const ARCHIVED = (true|false);/.test(html), 'reader knows if it is archived (those open at the top)');
     assert.ok(html.includes('const BLOCKS =') && html.includes('readParagraph: block'),
       'reader saves its position in app block numbering');
     assert.ok(html.indexOf('const BLOCKS =') < html.indexOf('for (const h of HLS) anchorHighlight(h)'),

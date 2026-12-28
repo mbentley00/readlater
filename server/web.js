@@ -1339,6 +1339,7 @@ const ORIGINAL_URL = ${jsonForScript(article.url || '')};
 const HAS_ORIGINAL = ${jsonForScript(hasOriginal)};
 const BACK_TO = ${jsonForScript(backTo)};
 const READ_AT = ${Number(article.readParagraph) || 0};
+const ARCHIVED = ${article.archived ? 'true' : 'false'};
 const CURRENT_BOOK = ${jsonForScript(book ? book.id : '')};
 // In a book, archiving a chapter moves on to the next one instead of the list.
 const AFTER_ARCHIVE = ${jsonForScript(nextHref || backTo)};
@@ -1401,7 +1402,7 @@ document.addEventListener('keydown', (e) => {
 // whitespace the rendered HTML ("<em>Tribune</em>") lacks, and a highlight can
 // span inline elements. So we canonicalize both sides, match in canonical space,
 // map the offsets back to the DOM, and wrap the range even across text nodes.
-const HLS = ${jsonForScript(hls.map((h) => ({ id: h.id, text: h.text })))};
+const HLS = ${jsonForScript(hls.map((h) => ({ id: h.id, text: h.text, p: h.paragraphIndex })))};
 const root = document.getElementById('content');
 
 // The article's blocks in the app's paragraph numbering — a port of
@@ -1458,10 +1459,11 @@ function canonNeedle(s) {
   return prevSpace ? out.slice(0, -1) : out;
 }
 // Flatten root's (still-unmarked) text nodes into a canonical string, keeping a
-// map from each canonical char back to its DOM position.
-function buildIndex() {
+// map from each canonical char back to its DOM position. withMarked keeps the
+// text that is already highlighted, for finding a position rather than marking.
+function buildIndex(withMarked) {
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
-    acceptNode: (nd) => nd.parentElement && nd.parentElement.closest('mark[data-hl-id]')
+    acceptNode: (nd) => !withMarked && nd.parentElement && nd.parentElement.closest('mark[data-hl-id]')
       ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT
   });
   const segs = [];
@@ -1515,6 +1517,41 @@ for (const h of HLS) anchorHighlight(h);
 
 // Highlights side panel: toggle (pushes the page aside), jump-to, and delete.
 const panel = document.getElementById('hl-panel');
+// List the panel in reading order. The server only knows save order (web
+// highlights carry no paragraph number), so sort by where each one landed on
+// the page: its mark; else its text, when another highlight already covers it;
+// else the paragraph the phone recorded. Any that can't be placed go last, in
+// the order they were saved.
+function sortPanel() {
+  const body = panel.querySelector('.hl-panel-body');
+  const marks = new Map();
+  root.querySelectorAll('mark[data-hl-id]').forEach((m) => { if (!marks.has(m.dataset.hlId)) marks.set(m.dataset.hlId, m); });
+  const byId = new Map(HLS.map((h) => [h.id, h]));
+  let full = null;
+  const place = (id) => {
+    if (marks.has(id)) return marks.get(id);
+    const h = byId.get(id);
+    if (!h) return null;
+    const needle = canonNeedle(h.text);
+    if (!full) full = buildIndex(true);
+    const ci = needle ? full.canon.indexOf(needle) : -1;
+    if (ci >= 0) {
+      const at = full.map[ci];
+      const seg = full.segs.find((s) => at < s.start + s.node.nodeValue.length);
+      if (seg) return seg.node;
+    }
+    return (Number.isInteger(h.p) && BLOCKS[h.p]) || null;
+  };
+  const rows = [...body.querySelectorAll('.hl-item')].map((el) => ({ el, at: place(el.dataset.hlId) }));
+  rows.sort((a, b) => {
+    if (a.at === b.at) return 0;
+    if (!a.at) return 1;
+    if (!b.at) return -1;
+    return a.at.compareDocumentPosition(b.at) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
+  });
+  for (const r of rows) body.appendChild(r.el);
+}
+sortPanel();
 function setPanel(open) {
   if (open) document.getElementById('rel-panel').hidden = true; // one side panel at a time
   panel.hidden = !open;
@@ -1649,7 +1686,7 @@ document.querySelectorAll('.hl-item').forEach(wirePanelItem);
 // a panel row. Reloading did the same thing with a flash of blank page, which
 // on a tablet read as "the app just refreshed on me".
 function addHighlightToDom(h) {
-  HLS.push({ id: h.id, text: h.text });
+  HLS.push({ id: h.id, text: h.text, p: h.paragraphIndex });
   anchorHighlight(h);
   const body = panel.querySelector('.hl-panel-body');
   if (body) {
@@ -1663,6 +1700,7 @@ function addHighlightToDom(h) {
     acts.appendChild(del); item.appendChild(t); item.appendChild(acts);
     body.appendChild(item);
     wirePanelItem(item);
+    sortPanel();
   }
   const n = panel.querySelectorAll('.hl-item').length;
   document.getElementById('hl-toggle').textContent = 'Highlights (' + n + ')';
@@ -1796,6 +1834,9 @@ window.addEventListener('scroll', () => {
 // ---- reading position: the first block still on screen, as the app counts
 // it. Restored on open; saved only once you've moved, so opening an article
 // here and leaving it at the top never wipes progress made on the phone.
+// An archived article is finished: it always opens at the top, so the browser's
+// own scroll memory (reload, back) is turned off for it as well.
+if (ARCHIVED) history.scrollRestoration = 'manual';
 const headerBottom = () => {
   const h = document.querySelector('header.site');
   return h && h.offsetParent !== null ? Math.max(0, h.getBoundingClientRect().bottom) : 0;
@@ -1809,7 +1850,7 @@ function currentBlock() {
 }
 let userMoved = false, savedBlock = READ_AT, saveTimer = 0;
 function restorePosition() {
-  if (userMoved || READ_AT <= 0 || READ_AT >= BLOCKS.length) return;
+  if (ARCHIVED || userMoved || READ_AT <= 0 || READ_AT >= BLOCKS.length) return;
   const el = BLOCKS[READ_AT];
   window.scrollTo(0, window.scrollY + el.getBoundingClientRect().top - headerBottom() - 8);
 }
