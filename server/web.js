@@ -373,6 +373,7 @@ form.search input[type=search] { flex:1; min-width:12rem; padding:.4rem .6rem; b
 form.search select { padding:.35rem .4rem; border:1px solid var(--line); border-radius:6px; background:var(--card); color:var(--fg); max-width:14rem; }
 /* Domain combobox — matches the selects it sits beside. */
 form.search input[list] { width:13rem; padding:.4rem .6rem; border:1px solid var(--line); border-radius:6px; background:var(--card); color:var(--fg); font:inherit; }
+form.search input[type=number] { width:4.2rem; padding:.35rem .4rem; border:1px solid var(--line); border-radius:6px; background:var(--card); color:var(--fg); font:inherit; }
 form.search label { color:var(--muted); display:flex; gap:.3rem; align-items:center; }
 .views { display:flex; gap:.5rem; flex-wrap:wrap; margin-bottom:.8rem; font-family:system-ui,sans-serif; }
 .view-chip { display:inline-flex; align-items:center; gap:.15rem; border:1px solid var(--line); border-radius:999px; padding:.15rem .3rem .15rem .7rem; font-size:.85rem; background:var(--card); }
@@ -2213,6 +2214,10 @@ function highlightsPage(ctx, user, url, prefs = {}) {
   const q = get('q').trim();
   const domain = get('domain').trim();
   const src = cleanSrc(get('src'));
+  // Highlights-per-article range; blank (0) leaves that end open.
+  const count = (k) => Math.min(1e6, Math.max(0, parseInt(get(k), 10) || 0));
+  let minHl = count('min'), maxHl = count('max');
+  if (maxHl && minHl > maxHl) [minHl, maxHl] = [maxHl, minHl];
   // Only the random seed sticks here (the nav links name each sort outright):
   // the same shuffled pile on every visit until ↻ Shuffle or another sort.
   const { sort, seed, setCookie } = stickySort(get, prefs.hlSort, HL_SORTS, 'recent');
@@ -2222,12 +2227,12 @@ function highlightsPage(ctx, user, url, prefs = {}) {
   const domainRows = ctx.store.highlightedDomains(user.id);
   const dom = domainFilter(domain, domainRows.map((r) => r.domain));
   const sources = src ? SOURCES[src].sources : null;
-  const total = ctx.store.highlightedArticlesCount(user.id, { q, ...dom, sources });
-  const arts = ctx.store.highlightedArticles(user.id, { q, ...dom, sources, sort, seed, limit: PAGE_SIZE, offset });
+  const total = ctx.store.highlightedArticlesCount(user.id, { q, ...dom, sources, minHl, maxHl });
+  const arts = ctx.store.highlightedArticles(user.id, { q, ...dom, sources, minHl, maxHl, sort, seed, limit: PAGE_SIZE, offset });
   const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const buildQs = (o) => {
     const p = new URLSearchParams();
-    for (const [k, v] of Object.entries({ q, domain, src, sort, seed, ...o })) if (v && !(k === 'sort' && v === 'recent')) p.set(k, String(v));
+    for (const [k, v] of Object.entries({ q, domain, src, min: minHl, max: maxHl, sort, seed, ...o })) if (v && !(k === 'sort' && v === 'recent')) p.set(k, String(v));
     const s = p.toString();
     return s ? `/highlights?${s}` : '/highlights';
   };
@@ -2261,17 +2266,20 @@ function highlightsPage(ctx, user, url, prefs = {}) {
   <input type="search" name="q" value="${escapeHtml(q)}" placeholder="Search highlight text, titles — &quot;quote&quot; for an exact phrase">
   ${domainPicker(domainRows, domain)}
   <select name="src" title="Where the highlighted article came from">${srcOpts}</select>
+  <label title="How many highlights the article has">Highlights
+    <input type="number" name="min" min="1" value="${minHl || ''}" placeholder="min" aria-label="Minimum highlights"> –
+    <input type="number" name="max" min="1" value="${maxHl || ''}" placeholder="max" aria-label="Maximum highlights"></label>
   <select name="sort">${sortOpts}</select>
   <button class="act" type="submit">Apply</button>
   ${sort === 'random' ? `<a class="act" href="${buildQs({ seed: newSeed(), page: '' })}" title="Reshuffle">↻ Shuffle</a>` : ''}
-  ${q || domain || src || sort !== 'recent' ? '<a class="back" href="/highlights">Clear</a>' : ''}
+  ${q || domain || src || minHl || maxHl || sort !== 'recent' ? '<a class="back" href="/highlights">Clear</a>' : ''}
 </form>`;
 
   const body = `<h1>Highlights</h1>
 ${searchForm}
 ${total ? `<div class="meta">${total.toLocaleString('en-US')} article${total === 1 ? '' : 's'} with highlights — open one to read them in place.</div>
 <ul class="articles">${items}</ul>${pager}`
-    : `<div class="empty">${q || domain || src ? 'No highlighted articles match those filters.' : 'No highlights yet — long-press a paragraph in the Android app, or select text in the reader.'}</div>`}
+    : `<div class="empty">${q || domain || src || minHl || maxHl ? 'No highlighted articles match those filters.' : 'No highlights yet — long-press a paragraph in the Android app, or select text in the reader.'}</div>`}
 <p class="meta"><a href="/api/highlights/export.md">Export all as Markdown</a></p>`;
   return { body, script: FILTER_SUBMIT_SCRIPT, setCookie };
 }

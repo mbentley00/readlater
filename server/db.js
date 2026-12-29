@@ -605,6 +605,14 @@ function hlWhere(userId, q, domain, domains = null, sources = null) {
   return { where: parts.join(' AND '), args };
 }
 
+/** HAVING clause for a highlights-per-article range; 0 leaves that end open. */
+function hlHaving(minHl, maxHl, args) {
+  const parts = [];
+  if (minHl > 0) { parts.push('COUNT(h.id) >= @minHl'); args.minHl = minHl; }
+  if (maxHl > 0) { parts.push('COUNT(h.id) <= @maxHl'); args.maxHl = maxHl; }
+  return parts.length ? `HAVING ${parts.join(' AND ')}` : '';
+}
+
 /**
  * WHERE fragment (plus its bindings) matching a query against an article's own
  * text and the text of its highlights. Every term is required, but each may land
@@ -1790,8 +1798,9 @@ function open(dataDir) {
       FROM highlights h LEFT JOIN articles a ON a.id = h.articleId
       WHERE h.userId = ? ORDER BY h.createdAt DESC`).all(userId),
     /** Articles that have highlights, with counts — for the highlights page. */
-    highlightedArticles: (userId, { q = '', domain = '', domains = null, sources = null, sort = 'recent', seed = '', limit = 0, offset = 0 } = {}) => {
+    highlightedArticles: (userId, { q = '', domain = '', domains = null, sources = null, minHl = 0, maxHl = 0, sort = 'recent', seed = '', limit = 0, offset = 0 } = {}) => {
       const { where, args } = hlWhere(userId, q, domain, domains, sources);
+      const having = hlHaving(minHl, maxHl, args);
       const sortKey = HL_SORTS[sort] ? sort : 'recent';
       if (sortKey === 'random') args.seed = String(seed || '');
       const order = HL_SORTS[sortKey];
@@ -1806,7 +1815,7 @@ function open(dataDir) {
       // columns; every sort key except title comes from highlights alone.
       let inner = `SELECT h.articleId AS id, COUNT(h.id) AS n, MAX(h.createdAt) AS lastHighlightAt
           FROM highlights h JOIN articles a ON a.id = h.articleId
-          WHERE ${where} GROUP BY h.articleId ORDER BY ${order}`;
+          WHERE ${where} GROUP BY h.articleId ${having} ORDER BY ${order}`;
       if (limit > 0) { inner += ' LIMIT @limit OFFSET @offset'; args.limit = limit; args.offset = Math.max(0, offset); }
       // The outer ORDER BY re-sorts the page: SQLite does not promise the join
       // preserves the subquery's order. The same sort expressions resolve here
@@ -1815,10 +1824,11 @@ function open(dataDir) {
           g.n AS n, g.lastHighlightAt AS lastHighlightAt
         FROM (${inner}) g JOIN articles a ON a.id = g.id ORDER BY ${order}`).all(args);
     },
-    highlightedArticlesCount: (userId, { q = '', domain = '', domains = null, sources = null } = {}) => {
+    highlightedArticlesCount: (userId, { q = '', domain = '', domains = null, sources = null, minHl = 0, maxHl = 0 } = {}) => {
       const { where, args } = hlWhere(userId, q, domain, domains, sources);
+      const having = hlHaving(minHl, maxHl, args);
       return sqlite.prepare(`SELECT COUNT(*) c FROM (SELECT a.id FROM highlights h
-        JOIN articles a ON a.id = h.articleId WHERE ${where} GROUP BY a.id)`).get(args).c;
+        JOIN articles a ON a.id = h.articleId WHERE ${where} GROUP BY a.id ${having})`).get(args).c;
     },
     /** Domains among a user's highlighted articles, with counts (for the filter). */
     // INDEXED BY: without stats the planner probes the id autoindex and reads

@@ -688,6 +688,14 @@ async function main() {
     assert.ok(html.includes('1 highlight'), 'highlights page shows per-article count');
     assert.ok(html.includes(`/read/${articleId}`), 'highlights page links to the article');
 
+    // min/max highlights per article (this article has 1), under any sort
+    const hlHtml = async (qs) => (await fetch(BASE + '/highlights?' + qs, { headers: { Cookie: aliceCookie } })).text();
+    for (const [qs, shown] of [['min=1&max=1', true], ['min=2', false], ['max=1', true], ['min=3&max=1', true],
+      ['sort=random&min=1', true], ['sort=random&min=2', false], ['min=&max=', true], ['min=junk', true]]) {
+      assert.strictEqual((await hlHtml(qs)).includes(`/read/${articleId}`), shown, `highlights range ${qs}`);
+    }
+    assert.ok(/href="[^"]*min=1&(amp;)?max=4[^"]*seed=[^"]*" title="Reshuffle"/.test(await hlHtml('sort=random&min=1&max=4')), 'Shuffle keeps the range');
+
     // topics page: the form and coverage line render (search itself is covered
     // by testTopics; this server's mock LLM only speaks HTML)
     res = await fetch(BASE + '/topics', { headers: { Cookie: aliceCookie } });
