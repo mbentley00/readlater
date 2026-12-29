@@ -178,19 +178,16 @@ private fun sendTtsCommand(
     action: String,
     articleId: String? = null,
     startParagraph: Int? = null,
-    /** Queue mode to start playback in: true = "play through" (archive each and
-     *  roll on), false = plain single-article listen. null (the default) leaves
-     *  the current mode untouched — for resume/transport commands that shouldn't
-     *  flip it. Only meaningful with ACTION_PLAY. */
-    autoAdvance: Boolean? = null
+    /** With ACTION_PLAY: leave sleep mode, back to the voice settings' speed. */
+    endSleepMode: Boolean = false
 ) {
     val intent = Intent(context, TtsService::class.java).setAction(action)
     if (action == TtsService.ACTION_PLAY || action == TtsService.ACTION_SET_POSITION) {
         intent.putExtra(TtsService.EXTRA_ARTICLE_ID, articleId)
         intent.putExtra(TtsService.EXTRA_START_PARAGRAPH, startParagraph ?: -1)
     }
-    if (autoAdvance != null && action == TtsService.ACTION_PLAY) {
-        intent.putExtra(TtsService.EXTRA_AUTO_ADVANCE, autoAdvance)
+    if (endSleepMode && action == TtsService.ACTION_PLAY) {
+        intent.putExtra(TtsService.EXTRA_SPEED, 0f)
     }
     if (action == TtsService.ACTION_PLAY) {
         // PLAY must go through startForegroundService so the service may promote itself.
@@ -212,6 +209,7 @@ fun ReaderScreen(
     val app = context.applicationContext as ReadLaterApp
     val repo = app.repository
     val settings = app.settings
+    var archiveOnFinish by remember { mutableStateOf(settings.archiveOnFinish) }
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
     val snackbarHostState = remember { SnackbarHostState() }
@@ -587,31 +585,24 @@ fun ReaderScreen(
                         Icon(Icons.Filled.Search, contentDescription = "Find in article")
                     }
                     if (a != null) {
-                        // Regular play: listen to just THIS article, no queue. Sits
-                        // to the left of the play-through button and is tinted while
-                        // a plain (non-queued) listen of this article is going. The
-                        // bottom bar keeps the play/pause transport; this is the
-                        // "start a listen that archives nothing / show it's the active mode" control.
-                        // Hark always plays through, so there this is the one play
-                        // button and the play-through button below is left out.
-                        val alwaysQueue = com.readlater.app.BuildConfig.PODCAST_APP
-                        val regularActive = isTtsThisArticle && ttsState.isPlaying &&
-                            (alwaysQueue || !ttsState.autoAdvance)
+                        // Play / pause this article, tinted while it is playing.
+                        // Whether it's archived at the end is the playlist
+                        // button's business, not this one's.
+                        val playingThis = isTtsThisArticle && ttsState.isPlaying
                         IconButton(
                             enabled = a.html != null,
                             onClick = {
                                 when {
-                                    regularActive -> sendTtsCommand(context, TtsService.ACTION_PAUSE)
-                                    isTtsThisArticle && !ttsState.isPlaying && (alwaysQueue || !ttsState.autoAdvance) ->
+                                    playingThis -> sendTtsCommand(context, TtsService.ACTION_PAUSE)
+                                    isTtsThisArticle && !ttsState.sleepMode ->
                                         sendTtsCommand(context, TtsService.ACTION_RESUME)
                                     else -> {
-                                        // Start (or switch to) a plain listen from the
-                                        // current scroll position, forcing queue OFF.
+                                        // Start from the current scroll position.
                                         followTts = true
                                         sendTtsCommand(
                                             context, TtsService.ACTION_PLAY, articleId,
                                             startFromView(),
-                                            autoAdvance = false
+                                            endSleepMode = true
                                         )
                                     }
                                 }
@@ -619,34 +610,35 @@ fun ReaderScreen(
                         ) {
                             Icon(
                                 Icons.Filled.PlayArrow,
-                                contentDescription = if (regularActive) "Pause" else "Play this article",
-                                tint = if (regularActive) MaterialTheme.colorScheme.primary
+                                contentDescription = if (playingThis) "Pause" else "Play this article",
+                                tint = if (playingThis) MaterialTheme.colorScheme.primary
                                 else LocalContentColor.current
                             )
                         }
-                        // "Play through": like the play button, which also rolls on
-                        // to the next article, but archives each one as it finishes.
-                        // Tapping again while it's on goes back to leaving them in
-                        // the inbox. Tinted while it is on for this article.
-                        if (!a.archived && !alwaysQueue) {
-                            val playingThrough = isTtsThisArticle && ttsState.autoAdvance
+                        // Archive-on-finish, on or off for every listen until
+                        // tapped again; tinted while on. It starts nothing.
+                        // Hark always archives, so it has no such button.
+                        if (!com.readlater.app.BuildConfig.PODCAST_APP) {
                             IconButton(onClick = {
-                                if (playingThrough) {
-                                    sendTtsCommand(context, TtsService.ACTION_TOGGLE_AUTO_ADVANCE)
-                                } else {
-                                    followTts = true
-                                    sendTtsCommand(
-                                        context, TtsService.ACTION_PLAY, articleId,
-                                        autoAdvance = true
+                                val on = !archiveOnFinish
+                                archiveOnFinish = on
+                                settings.archiveOnFinish = on
+                                if (ttsState.articleId != null) {
+                                    sendTtsCommand(context, TtsService.ACTION_ARCHIVE_MODE_CHANGED)
+                                }
+                                scope.launch {
+                                    snackbarHostState.showSnackbar(
+                                        if (on) "Articles are archived when you finish listening"
+                                        else "Finished articles stay in the inbox"
                                     )
                                 }
                             }) {
                                 Icon(
                                     Icons.AutoMirrored.Filled.PlaylistPlay,
-                                    contentDescription = if (playingThrough)
-                                        "Archiving each article as it finishes — tap to leave them in the inbox"
-                                    else "Play through: read this aloud, then archive it and play the next",
-                                    tint = if (playingThrough) MaterialTheme.colorScheme.primary
+                                    contentDescription = if (archiveOnFinish)
+                                        "Archive when finished: on"
+                                    else "Archive when finished: off",
+                                    tint = if (archiveOnFinish) MaterialTheme.colorScheme.primary
                                     else LocalContentColor.current
                                 )
                             }

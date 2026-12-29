@@ -147,7 +147,6 @@ suspend fun playSleepPick(
             .setAction(TtsService.ACTION_PLAY)
             .putExtra(TtsService.EXTRA_ARTICLE_ID, a.id)
             .putExtra(TtsService.EXTRA_START_PARAGRAPH, if (done) 0 else -1)
-            .putExtra(TtsService.EXTRA_AUTO_ADVANCE, false)
             .putExtra(TtsService.EXTRA_SPEED, SLEEP_SPEED)
         ContextCompat.startForegroundService(context, play)
         if (timerMinutes != null) {

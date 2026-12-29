@@ -57,7 +57,7 @@ data class TtsPlaybackState(
     val serverVoice: Boolean = false,
     /** elapsedRealtime() at which the sleep timer will pause playback; 0 = no timer. */
     val sleepTimerEndsAt: Long = 0L,
-    /** Binge mode: archive each article on completion and play the next. */
+    /** Archiving each article as it finishes (the setting; never in sleep mode). */
     val autoAdvance: Boolean = false,
     /** Playing a shared podcast episode's own audio (not a voice reading its transcript). */
     val podcast: Boolean = false,
@@ -89,7 +89,7 @@ class TtsService : MediaBrowserServiceCompat() {
         const val ACTION_STOP = "com.readlater.app.tts.action.STOP"
         const val ACTION_SET_POSITION = "com.readlater.app.tts.action.SET_POSITION"
         const val ACTION_SET_SLEEP_TIMER = "com.readlater.app.tts.action.SET_SLEEP_TIMER"
-        const val ACTION_TOGGLE_AUTO_ADVANCE = "com.readlater.app.tts.action.TOGGLE_AUTO_ADVANCE"
+        const val ACTION_ARCHIVE_MODE_CHANGED = "com.readlater.app.tts.action.ARCHIVE_MODE_CHANGED"
         /** The podcast speed setting changed: re-apply it from where playback is. */
         const val ACTION_SET_SPEED = "com.readlater.app.tts.action.SET_SPEED"
         /** Skip ahead in an episode by EXTRA_SKIP_MS (the reader's button). */
@@ -107,15 +107,9 @@ class TtsService : MediaBrowserServiceCompat() {
 
         /** On ACTION_PLAY: speak at this rate instead of the voice settings,
          *  without changing them — sleep mode. Lasts until Stop, or until a
-         *  PLAY that sets the queue mode (EXTRA_AUTO_ADVANCE), i.e. a normal
-         *  listen started from the reader. */
+         *  PLAY that passes 0, i.e. a normal listen started from the
+         *  reader's play button. */
         const val EXTRA_SPEED = "speed"
-
-        /** On ACTION_PLAY: also switch auto-advance on, so this article plays and
-         *  then keeps going through the inbox. Only ever enables it — the
-         *  internal PLAY that hops to the next article omits it and must not
-         *  clear the mode it is running under. */
-        const val EXTRA_AUTO_ADVANCE = "autoAdvance"
 
         /** On ACTION_PLAY: load the article but leave it paused (internal —
          *  archiving mid-queue while paused queues the next one up, silent). */
@@ -267,13 +261,14 @@ class TtsService : MediaBrowserServiceCompat() {
     private var currentIndex = 0
     private var isPlaying = false
 
-    // Playing always runs on into a next article (sleep mode aside). With
-    // auto-advance ("binge") on, finishing one also archives it. Survives
-    // pause/resume and the hop between articles; cleared only by Stop.
-    // Hark only ever plays through: an episode that finishes is archived and
-    // the next one starts, however playback was begun and whatever stops it.
-    private var autoAdvance = com.readlater.app.BuildConfig.PODCAST_APP
-        set(value) { field = value || com.readlater.app.BuildConfig.PODCAST_APP }
+    // Playing always runs on into a next article (sleep mode aside). With this
+    // on, finishing one also archives it. It is read from the setting each time
+    // rather than kept here: a copy was lost whenever Android closed the player
+    // or a listen started from somewhere that didn't pass it on. Sleep mode
+    // never archives; Hark always does.
+    private val autoAdvance: Boolean
+        get() = com.readlater.app.BuildConfig.PODCAST_APP ||
+            (app.settings.archiveOnFinish && rateOverride <= 0f)
 
     /** Sleep mode's fixed speed; 0 = use the voice settings. */
     private var rateOverride = 0f
@@ -684,7 +679,7 @@ class TtsService : MediaBrowserServiceCompat() {
             ACTION_STOP -> handleStop()
             ACTION_SET_POSITION -> handleSetPosition(intent)
             ACTION_SET_SLEEP_TIMER -> handleSetSleepTimer(intent.getIntExtra(EXTRA_SLEEP_MINUTES, 0))
-            ACTION_TOGGLE_AUTO_ADVANCE -> handleToggleAutoAdvance()
+            ACTION_ARCHIVE_MODE_CHANGED -> handleArchiveModeChanged()
             ACTION_SET_SPEED -> handleSetSpeed()
             ACTION_SKIP_AHEAD -> handleSkipPodcast(
                 intent.getIntExtra(EXTRA_SKIP_MS, BUTTON_SKIP_MS), announce = false
@@ -840,26 +835,11 @@ class TtsService : MediaBrowserServiceCompat() {
                 return@launch
             }
             articleId = article.id
-            // Queue mode is set ONLY when the caller says so explicitly: the two
-            // reader buttons pass the extra (queued = true, regular = false) so
-            // starting a plain listen also turns play-through OFF. Every internal
-            // hop (handleArchiveAndNext) omits the extra and must inherit the mode
-            // it's running under, so absence means "leave autoAdvance unchanged".
-            if (intent.hasExtra(EXTRA_AUTO_ADVANCE)) {
-                autoAdvance = intent.getBooleanExtra(EXTRA_AUTO_ADVANCE, false)
-            } else if (freshService && article.id == app.settings.resumeArticleId) {
-                // Picking the same listen back up after Android stopped it (the
-                // reader's play button, the resume prompt, the car's Recent):
-                // carry on in the mode it was in, as a headset Play does.
-                autoAdvance = app.settings.resumeAutoAdvance
-                logDbg("resuming after a stop → play-through ${if (autoAdvance) "on" else "off"}")
-            }
-            // Sleep mode's speed: set by its PLAY; a reader-started listen
-            // (which always states its queue mode) goes back to the settings.
+            // Sleep mode's speed: set by its PLAY; the reader's play button
+            // passes 0 to go back to the settings. The hop to a next article
+            // omits it and stays in the mode it's running under.
             if (intent.hasExtra(EXTRA_SPEED)) {
                 rateOverride = intent.getFloatExtra(EXTRA_SPEED, 0f).coerceIn(0f, 2f)
-            } else if (intent.hasExtra(EXTRA_AUTO_ADVANCE)) {
-                rateOverride = 0f
             }
             disarmArchive() // a pending confirmation never carries to a new article
             reviving = false
@@ -868,7 +848,6 @@ class TtsService : MediaBrowserServiceCompat() {
             app.settings.lastArticleId = article.id
             // ...and the target for a Play press after Android closes the player.
             app.settings.resumeArticleId = article.id
-            app.settings.resumeAutoAdvance = autoAdvance
             if (com.readlater.app.BuildConfig.PODCAST_APP) app.repository.noteShowListened(article)
             articleTitle = article.title
             articleSite = article.siteName?.takeIf { it.isNotBlank() }
@@ -1019,7 +998,6 @@ class TtsService : MediaBrowserServiceCompat() {
             Intent(this, TtsService::class.java)
                 .setAction(ACTION_PLAY)
                 .putExtra(EXTRA_ARTICLE_ID, id)
-                .putExtra(EXTRA_AUTO_ADVANCE, app.settings.resumeAutoAdvance)
         )
         return true
     }
@@ -1377,8 +1355,10 @@ class TtsService : MediaBrowserServiceCompat() {
             val current = withContext(Dispatchers.IO) { app.database.articleDao().getById(id) } ?: return@launch
             app.repository.markHeard(id)
             val next = app.repository.nextAfterInView(current)
-            if (!current.archived) app.repository.toggleArchive(current)
-            Toast.makeText(this@TtsService, "Archived", Toast.LENGTH_SHORT).show()
+            if (!current.archived) {
+                app.repository.toggleArchive(current)
+                Toast.makeText(this@TtsService, "Archived", Toast.LENGTH_SHORT).show()
+            }
             if (next != null) {
                 handlePlay(
                     Intent(this@TtsService, TtsService::class.java)
@@ -1399,8 +1379,8 @@ class TtsService : MediaBrowserServiceCompat() {
     }
 
     /** An article finished playing on its own: roll on to the next, archiving
-     *  this one in auto-advance ("binge") mode and otherwise just resetting it
-     *  to the top. Sleep mode stops instead, except within a book. This is the
+     *  this one if archive-on-finish is on and otherwise leaving it in the
+     *  inbox. Either way a replay starts from the top. Sleep mode stops instead, except within a book. This is the
      *  single choke point every completion path uses. */
     private fun handleArticleComplete() {
         if (podcastFile != null) {
@@ -1411,11 +1391,14 @@ class TtsService : MediaBrowserServiceCompat() {
         }
         if (autoAdvance) {
             logDbg("auto-advance: article complete → chime & next")
-            playChime() // gentle hand-off cue; only on natural completion in queue mode
-            handleArchiveAndNext() // keeps autoAdvance on; stops only when nothing is left
+            playChime() // gentle hand-off cue; only on natural completion
+            currentIndex = 0
+            // Local: the archive below pushes it along with the archived flag.
+            articleId?.let { app.repository.saveTtsPositionLocal(it, 0) }
+            handleArchiveAndNext() // stops only when nothing is left
         } else {
             currentIndex = 0
-            // Nothing is archived here: that stays the play-through mode's job.
+            // Nothing is archived here: archive-on-finish is off, or it's sleep mode.
             val finished = articleId
             val sleeping = rateOverride > 0f
             if (finished == null ||
@@ -1517,26 +1500,11 @@ class TtsService : MediaBrowserServiceCompat() {
         }.onFailure { logDbg("chime failed: ${it.message}") }
     }
 
-    /** Toggle binge mode. Turning it on while playing just arms the archive-on-
-     *  complete behavior; turning it on while idle also starts playback. */
-    private fun handleToggleAutoAdvance() {
-        if (com.readlater.app.BuildConfig.PODCAST_APP) return // always on there
-        autoAdvance = !autoAdvance
-        // Kept for a resume after Android closes the player, like a PLAY's mode.
-        if (articleId != null && articleId == app.settings.resumeArticleId) {
-            app.settings.resumeAutoAdvance = autoAdvance
-        }
-        Toast.makeText(
-            this,
-            if (autoAdvance) "Auto-advance on — archives & plays the next when each finishes"
-            else "Auto-advance off",
-            Toast.LENGTH_SHORT
-        ).show()
-        if (autoAdvance && !isPlaying) {
-            if (articleId != null) handleResume()
-        }
-        publishState()
-        updateNotification()
+    /** The reader's playlist button changed the archive-on-finish setting:
+     *  refresh what the reader is shown. The setting itself is read live. */
+    private fun handleArchiveModeChanged() {
+        logDbg("archive on finish → ${if (app.settings.archiveOnFinish) "on" else "off"}")
+        if (articleId != null) publishState() else stopSelf()
     }
 
     /** Move the listening position without changing play/pause state —
@@ -1586,8 +1554,7 @@ class TtsService : MediaBrowserServiceCompat() {
         cancelPausedTimers()
         isPlaying = false
         disarmArchive()
-        autoAdvance = false // Stop is the "user intervenes" that ends a binge
-        rateOverride = 0f // ...and sleep mode
+        rateOverride = 0f // ends sleep mode
         tts?.stop()
         mainHandler.removeCallbacks(sleepRunnable)
         sleepTimerEndsAt = 0L

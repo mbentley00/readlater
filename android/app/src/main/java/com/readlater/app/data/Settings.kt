@@ -232,16 +232,17 @@ class Settings(context: Context) {
             prefs.edit().putString("show_listened_at", o.toString()).apply()
         }
 
-    /** Whether play-through was on for [resumeArticleId]. */
-    var resumeAutoAdvance: Boolean
-        get() = prefs.getBoolean(KEY_RESUME_AUTO_ADVANCE, false)
+    /** Archive an article when it has been listened to the end, however the
+     *  listen was started. Changed only by the reader's playlist button. */
+    var archiveOnFinish: Boolean
+        get() = prefs.getBoolean(KEY_ARCHIVE_ON_FINISH, true)
         set(value) {
-            prefs.edit().putBoolean(KEY_RESUME_AUTO_ADVANCE, value).apply()
+            prefs.edit().putBoolean(KEY_ARCHIVE_ON_FINISH, value).apply()
         }
 
     private companion object {
         const val KEY_RESUME_ARTICLE = "resume_article_id"
-        const val KEY_RESUME_AUTO_ADVANCE = "resume_auto_advance"
+        const val KEY_ARCHIVE_ON_FINISH = "archive_on_finish"
         const val KEY_SERVER_URL = "server_url"
         const val KEY_TOKEN = "token"
         const val KEY_TTS_RATE = "tts_speech_rate"
